@@ -10,7 +10,7 @@ Skipper is an unofficial [OpenAI Skydive](https://openai.com/index/meet-skydive/
 
 ![Skipper draws a sailboat and a moon on an empty Pond desktop, then adds shooting stars after a spoken request](docs/media/draw-and-voice.gif)
 
-**Use your apps.** Skipper opens Helium to look up how far away the Moon is, drafts the answer in Discord without sending it, then asks omp in Tern how long the trip would take by sailboat.
+**Use your apps.** Skipper opens Helium to look up how far away the Moon is, drafts the answer in Discord without sending it, then asks a coding agent in Tern how long the trip would take by sailboat.
 
 ![Skipper opens Helium, Discord and Tern through Vicinae and works in each one](docs/media/computer-use.gif)
 
@@ -49,21 +49,9 @@ Skipper opens apps through `vicinae open` rather than toggling a shortcut. It ch
 
 Settings live in `~/.config/skipper/config.toml`; local login state lives in `~/.local/state/skipper/auth.json`. XDG directory overrides are respected. The panel reads Pond’s `pond-interface/theme.json` directly.
 
-## Let other agents use it
+## MCP server
 
-`skipper mcp` is an MCP server that gives coding agents one tool, `use_computer`. The agent describes a task, such as filling in a form, and Skydive does it on your desktop.
-
-For [omp](https://github.com/can1357/oh-my-pi), add this to `~/.omp/agent/mcp.json`, then run `/mcp reload`:
-
-```json
-{
-	"mcpServers": {
-		"skipper": { "command": "skipper", "args": ["mcp"], "cwd": "${HOME}" }
-	}
-}
-```
-
-Any other MCP client that starts stdio servers works the same way: run `skipper` with the argument `mcp` inside your Pond session. Sign in to Skipper first.
+Skipper can also be the hands of another agent. `skipper mcp` is a stdio MCP server with one tool, `use_computer`: your agent describes a task, such as filling in a form or looking something up in an app, and Skydive does it on your desktop. Skydive sees the screen and acts on it directly, so your agent doesn’t have to work through screenshots one click at a time.
 
 The agent gets back what Skydive says, a short outline of what it did in each window, and a screenshot of the display once it finishes. For example:
 
@@ -77,9 +65,14 @@ What it did:
 Took 4 seconds.
 ```
 
-Text is quoted only if it was part of the agent's request. Anything else Skydive types is counted, not shown.
+The outline stays short however long the task runs. It quotes typed text only if the agent’s request contained it or Skydive typed it into the launcher. Anything else is counted, not shown.
 
-**An agent with this tool can act on your real desktop and signed-in accounts, and it sees the final screenshot.** Tasks appear in the Skipper bar under the agent's name. You can pause or stop them there, and only you can answer approval requests. Agent sessions never use your microphone or system audio, run one at a time, and end with the task. A task stops after 5 minutes unless the agent asks for a different limit, up to 30.
+**An agent with this tool can act on your real desktop and signed-in accounts, and it sees a screenshot of the whole display when a task ends.**
+
+- Tasks run in the Skipper bar under the agent’s name. Pause or stop them there at any time. If you stop one, the agent gets no screenshot.
+- Only you can answer Skydive’s approval requests.
+- The microphone starts off, and system audio is never shared.
+- Tasks run one at a time, and the session ends with the task. The limit is 5 minutes unless the agent asks for another, up to 30.
 
 ## Credits and licensing
 
