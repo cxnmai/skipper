@@ -1,0 +1,657 @@
+//! Persistent user configuration (`config.toml` with legacy `session.json` fallback).
+use std::{
+    env,
+    io::Write,
+    net::SocketAddrV4,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use tempfile::NamedTempFile;
+
+use crate::{actions::Actions, audio_devices::validate_device_name, options::WakeConfig};
+
+pub const CONFIG_TOML_NAME: &str = "config.toml";
+pub const LEGACY_JSON_NAME: &str = "session.json";
+pub const REASONING_EFFORTS: &[&str] = &["none", "xlow", "low", "medium", "high", "xhigh"];
+pub const DEFAULT_REASONING_EFFORT: &str = "low";
+pub const DEFAULT_FPS: f64 = 10.0;
+pub const DEFAULT_MIC: bool = true;
+pub const PLANNER_INTERVAL: std::ops::RangeInclusive<u64> = 5..=3600;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum PlannerMode {
+    #[default]
+    Step,
+    Continuous,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum PlannerTools {
+    #[default]
+    Limited,
+    Full,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewChange {
+    IntervalSeconds(u64),
+    ReviewOnReport(bool),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PlannerConfig {
+    pub enabled: bool,
+    pub mode: PlannerMode,
+    pub tools: PlannerTools,
+    pub model: String,
+    pub interval_seconds: u64,
+    pub review_on_report: bool,
+    pub use_audio_settings: bool,
+    pub reasoning_effort: String,
+    /// `fast` (sent as `priority`) or another Codex service tier; empty uses the default.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub service_tier: String,
+    #[serde(alias = "meta_prompt", skip_serializing_if = "String::is_empty")]
+    pub instructions: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub brief: String,
+}
+
+impl Default for PlannerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: PlannerMode::default(),
+            tools: PlannerTools::default(),
+            model: "gpt-6.3-astra".into(),
+            interval_seconds: 15,
+            review_on_report: true,
+            use_audio_settings: false,
+            reasoning_effort: "low".into(),
+            service_tier: String::new(),
+            instructions: String::new(),
+            brief: String::new(),
+        }
+    }
+}
+
+impl PlannerConfig {
+    pub fn apply_review_change(&mut self, change: ReviewChange) -> Result<()> {
+        match change {
+            ReviewChange::IntervalSeconds(seconds) => {
+                Self::validate_interval(seconds)?;
+                self.interval_seconds = seconds;
+            }
+            ReviewChange::ReviewOnReport(enabled) => self.review_on_report = enabled,
+        }
+        Ok(())
+    }
+
+    fn validate_interval(seconds: u64) -> Result<()> {
+        ensure!(
+            PLANNER_INTERVAL.contains(&seconds),
+            "Use a planner interval between 5 and 3600 seconds"
+        );
+        Ok(())
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.model.is_empty()
+                && self.model.len() <= 128
+                && !self
+                    .model
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace()),
+            "Use a non-empty planner model name without spaces"
+        );
+        ensure!(
+            is_identifier(&self.reasoning_effort),
+            "Use a planner reasoning_effort such as low, medium, high or xhigh"
+        );
+        ensure!(
+            self.service_tier.is_empty() || is_identifier(&self.service_tier),
+            "Use a planner service_tier such as fast, or leave it empty"
+        );
+        Self::validate_interval(self.interval_seconds)
+    }
+
+    /// The Codex `service_tier` request value, if any.
+    pub fn request_service_tier(&self) -> Option<&str> {
+        match self.service_tier.as_str() {
+            "" | "default" => None,
+            "fast" => Some("priority"),
+            tier => Some(tier),
+        }
+    }
+}
+
+fn is_identifier(value: &str) -> bool {
+    (1..=32).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigFormat {
+    Toml,
+    Json,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WakeWordTable {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_phrases: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_phrases: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threshold: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chimes: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_dir: Option<PathBuf>,
+}
+
+impl From<&WakeConfig> for WakeWordTable {
+    fn from(cfg: &WakeConfig) -> Self {
+        let threshold = (f64::from(cfg.threshold) * 1000.0).round() / 1000.0;
+        Self {
+            enabled: Some(cfg.enabled),
+            start_phrases: Some(cfg.start_phrases.clone()),
+            stop_phrases: Some(cfg.stop_phrases.clone()),
+            threshold: Some(threshold),
+            chimes: Some(cfg.chimes),
+            model_dir: cfg
+                .model_dir
+                .as_ref()
+                .filter(|p| !p.as_os_str().is_empty())
+                .cloned(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum WakeWordSetting {
+    Flag(bool),
+    Table(WakeWordTable),
+}
+
+impl WakeWordSetting {
+    pub fn into_wake_config(self) -> WakeConfig {
+        let mut wake = WakeConfig::default();
+        match self {
+            Self::Flag(enabled) => wake.enabled = enabled,
+            Self::Table(table) => {
+                if let Some(enabled) = table.enabled {
+                    wake.enabled = enabled;
+                }
+                if let Some(phrases) = table.start_phrases {
+                    wake.start_phrases = phrases.into_iter().map(|p| p.trim().to_owned()).collect();
+                }
+                if let Some(phrases) = table.stop_phrases {
+                    wake.stop_phrases = phrases.into_iter().map(|p| p.trim().to_owned()).collect();
+                }
+                if let Some(threshold) = table.threshold {
+                    wake.threshold = threshold as f32;
+                }
+                if let Some(chimes) = table.chimes {
+                    wake.chimes = chimes;
+                }
+                if let Some(model_dir) = table.model_dir
+                    && !model_dir.as_os_str().is_empty()
+                {
+                    wake.model_dir = Some(model_dir);
+                }
+            }
+        }
+        wake
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ConfigFile {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub close_to_tray: Option<bool>,
+    /// Show each command and protocol event in the control bar's log.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log_details: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mic: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mic_device: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub system_audio: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overlay: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub typewriter: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_memory: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_connect: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub play_audio: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speaker_device: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speak_labels: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage_reminders: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fps: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wake_word: Option<WakeWordSetting>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub planner: Option<PlannerConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtc_http_proxy: Option<String>,
+    #[serde(skip_serializing_if = "Actions::is_empty")]
+    pub(crate) actions: Actions,
+}
+
+impl ConfigFile {
+    pub fn resolved_wake_config(&self) -> WakeConfig {
+        self.wake_word
+            .clone()
+            .map(WakeWordSetting::into_wake_config)
+            .unwrap_or_default()
+    }
+
+    pub fn set_wake_config(&mut self, cfg: &WakeConfig) {
+        self.wake_word = Some(WakeWordSetting::Table(WakeWordTable::from(cfg)));
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        self.actions.validate()?;
+        if let Some(effort) = &self.reasoning_effort {
+            ensure!(
+                REASONING_EFFORTS.contains(&effort.as_str()),
+                "Use reasoning_effort of none, xlow, low, medium, high, or xhigh"
+            );
+        }
+        if let Some(fps) = self.fps {
+            ensure!(
+                fps.is_finite()
+                    && fps > 0.0
+                    && fps <= 30.0
+                    && Duration::try_from_secs_f64(1.0 / fps).is_ok(),
+                "Use a positive frame rate up to 30"
+            );
+        }
+        if let Some(seconds) = self.timeout {
+            ensure!(
+                Duration::try_from_secs_f64(seconds).is_ok_and(
+                    |d| !d.is_zero() && std::time::Instant::now().checked_add(d).is_some()
+                ),
+                "Use a positive, finite timeout"
+            );
+        }
+        if let Some(device) = &self.mic_device {
+            validate_device_name(device)?;
+        }
+        if let Some(device) = &self.speaker_device {
+            validate_device_name(device)?;
+        }
+        self.resolved_wake_config().validate()?;
+        if let Some(planner) = &self.planner {
+            planner.validate()?;
+        }
+        if let Some(proxy) = &self.rtc_http_proxy {
+            parse_rtc_http_proxy(proxy)?;
+        }
+        Ok(())
+    }
+
+    pub fn parse_str(content: &str, path: &Path) -> Result<Self> {
+        let parsed = match explicit_format(path) {
+            Some(ConfigFormat::Json) => serde_json::from_str::<Self>(content)
+                .with_context(|| format!("Parsing JSON config {}", path.display()))?,
+            Some(ConfigFormat::Toml) => toml::from_str::<Self>(content)
+                .with_context(|| format!("Parsing TOML config {}", path.display()))?,
+            None => {
+                if content.trim_start().starts_with('{') {
+                    serde_json::from_str::<Self>(content)
+                        .or_else(|_| toml::from_str::<Self>(content))
+                        .with_context(|| format!("Parsing {}", path.display()))?
+                } else {
+                    toml::from_str::<Self>(content)
+                        .or_else(|_| serde_json::from_str::<Self>(content))
+                        .with_context(|| format!("Parsing {}", path.display()))?
+                }
+            }
+        };
+        parsed.validate()?;
+        Ok(parsed)
+    }
+
+    pub fn load_from_path(path: &Path) -> Result<Self> {
+        let content =
+            std::fs::read_to_string(path).with_context(|| format!("Reading {}", path.display()))?;
+        Self::parse_str(&content, path)
+    }
+
+    pub fn to_formatted_string(&self, format: ConfigFormat) -> Result<String> {
+        self.validate()?;
+        match format {
+            ConfigFormat::Toml => {
+                let mut out =
+                    toml::to_string_pretty(self).context("Serializing configuration as TOML")?;
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                Ok(out)
+            }
+            ConfigFormat::Json => {
+                let mut out = serde_json::to_string_pretty(self)
+                    .context("Serializing configuration as JSON")?;
+                out.push('\n');
+                Ok(out)
+            }
+        }
+    }
+
+    /// Atomically validate and write this config to `path`.
+    pub fn save_to_path(&self, path: &Path) -> Result<()> {
+        let format = save_format_for_path(path);
+        let rendered = self.to_formatted_string(format)?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("Creating config directory {}", parent.display()))?;
+        let mut temp = NamedTempFile::new_in(parent)
+            .with_context(|| format!("Creating temporary file in {}", parent.display()))?;
+        temp.write_all(rendered.as_bytes())
+            .with_context(|| format!("Writing {}", path.display()))?;
+        temp.as_file()
+            .sync_all()
+            .with_context(|| format!("Syncing {}", path.display()))?;
+        temp.persist(path)
+            .map_err(|e| e.error)
+            .with_context(|| format!("Replacing {}", path.display()))?;
+        Ok(())
+    }
+}
+
+pub fn default_config_dir() -> Option<PathBuf> {
+    {
+        env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+    }
+}
+
+/// Directory for per-user state files (`$XDG_STATE_HOME/skipper`).
+pub fn default_state_dir() -> Option<PathBuf> {
+    {
+        env::var_os("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("state")))
+            .map(|dir| dir.join("skipper"))
+    }
+}
+
+pub fn default_toml_path() -> Option<PathBuf> {
+    default_config_dir().map(|dir| dir.join("skipper").join(CONFIG_TOML_NAME))
+}
+
+pub fn legacy_json_path() -> Option<PathBuf> {
+    default_config_dir().map(|dir| dir.join("skipper").join(LEGACY_JSON_NAME))
+}
+
+pub fn resolve_load_path_in(config_dir: Option<&Path>, explicit: Option<&Path>) -> Option<PathBuf> {
+    if let Some(path) = explicit {
+        return Some(path.to_path_buf());
+    }
+    let dir = config_dir?.join("skipper");
+    let toml_path = dir.join(CONFIG_TOML_NAME);
+    if toml_path.symlink_metadata().is_ok() {
+        return Some(toml_path);
+    }
+    let json_path = dir.join(LEGACY_JSON_NAME);
+    if json_path.symlink_metadata().is_ok() {
+        return Some(json_path);
+    }
+    None
+}
+
+pub fn resolve_load_path(explicit: Option<&Path>) -> Option<PathBuf> {
+    resolve_load_path_in(default_config_dir().as_deref(), explicit)
+}
+
+/// Target file for automatic writes: explicit `--config`/`--session-config` if provided,
+/// otherwise `$XDG_CONFIG_HOME/skipper/config.toml`.
+pub fn resolve_save_path_in(config_dir: Option<&Path>, explicit: Option<&Path>) -> Result<PathBuf> {
+    if let Some(path) = explicit {
+        return Ok(path.to_path_buf());
+    }
+    config_dir
+        .map(|dir| dir.join("skipper").join(CONFIG_TOML_NAME))
+        .context("Could not determine configuration directory")
+}
+
+pub fn resolve_save_path(explicit: Option<&Path>) -> Result<PathBuf> {
+    resolve_save_path_in(default_config_dir().as_deref(), explicit)
+}
+
+pub fn explicit_format(path: &Path) -> Option<ConfigFormat> {
+    let ext = path.extension()?.to_str()?;
+    if ext.eq_ignore_ascii_case("json") {
+        Some(ConfigFormat::Json)
+    } else if ext.eq_ignore_ascii_case("toml") {
+        Some(ConfigFormat::Toml)
+    } else {
+        None
+    }
+}
+
+pub fn save_format_for_path(path: &Path) -> ConfigFormat {
+    explicit_format(path).unwrap_or(ConfigFormat::Toml)
+}
+
+pub fn display_path(path: &Path) -> String {
+    if let Some(home) = env::var_os("HOME")
+        && let Ok(rel) = path.strip_prefix(Path::new(&home))
+    {
+        return format!("~/{}", rel.display());
+    }
+    path.display().to_string()
+}
+
+/// Split a command string into argv tokens with basic single/double-quote support.
+pub fn parse_argv(input: &str) -> Result<Vec<String>> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            Some('"') => {
+                if ch == '"' {
+                    quote = None;
+                } else if ch == '\\'
+                    && let Some(&next) = chars.peek()
+                    && matches!(next, '"' | '\\')
+                {
+                    current.push(chars.next().unwrap());
+                } else {
+                    current.push(ch);
+                }
+            }
+            None => match ch {
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    in_token = true;
+                }
+                c if c.is_whitespace() => {
+                    if in_token {
+                        args.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                }
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                        in_token = true;
+                    } else {
+                        bail!("Trailing backslash in command");
+                    }
+                }
+                c => {
+                    current.push(c);
+                    in_token = true;
+                }
+            },
+            Some(_) => unreachable!(),
+        }
+    }
+    if quote.is_some() {
+        bail!("Unclosed quote in command");
+    }
+    if in_token {
+        args.push(current);
+    }
+    Ok(args)
+}
+
+/// Format an argv slice into a single editable command line that round-trips via `parse_argv`.
+pub fn format_argv(argv: &[String]) -> String {
+    argv.iter()
+        .map(|arg| {
+            if arg.is_empty()
+                || arg
+                    .chars()
+                    .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\'))
+            {
+                let escaped = arg.replace('\\', "\\\\").replace('"', "\\\"");
+                format!("\"{escaped}\"")
+            } else {
+                arg.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Parse the loopback HTTP CONNECT proxy used for native ICE-TCP.
+pub fn parse_rtc_http_proxy(value: &str) -> Result<SocketAddrV4> {
+    let value = value.trim();
+    let addr = value.strip_prefix("http://").unwrap_or(value);
+    let addr = addr.strip_suffix('/').unwrap_or(addr);
+    let proxy = addr
+        .parse::<SocketAddrV4>()
+        .ok()
+        .filter(|proxy| proxy.ip().is_loopback() && proxy.port() != 0)
+        .with_context(|| {
+            format!(
+                "Use a loopback HTTP proxy such as 127.0.0.1:8080 for the RTC proxy, not {value:?}"
+            )
+        })?;
+    Ok(proxy)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn planner_and_audio_settings_round_trip() -> Result<()> {
+        let config = ConfigFile {
+            mic: Some(false),
+            planner: Some(PlannerConfig::default()),
+            ..Default::default()
+        };
+        let serialized = config.to_formatted_string(ConfigFormat::Toml)?;
+        assert_eq!(
+            ConfigFile::parse_str(&serialized, Path::new("config.toml"))?,
+            config
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn argv_parser_and_formatter_round_trip() -> Result<()> {
+        for case in [
+            vec!["niri", "msg", "action", "focus-workspace", "10"],
+            vec!["sh", "-c", "echo \"hello world\""],
+            vec!["notify-send", "Title with spaces", "a\\b"],
+        ] {
+            let expected: Vec<String> = case.into_iter().map(String::from).collect();
+            assert_eq!(parse_argv(&format_argv(&expected))?, expected);
+        }
+        assert!(parse_argv("echo \"unclosed").is_err());
+        assert!(parse_argv("echo trailing\\").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn rtc_proxy_validation() -> Result<()> {
+        let expected: SocketAddrV4 = "127.0.0.1:8080".parse()?;
+        for value in ["127.0.0.1:8080", " http://127.0.0.1:8080/ "] {
+            assert_eq!(parse_rtc_http_proxy(value)?, expected);
+        }
+        for value in [
+            "10.0.0.2:8080",
+            "127.0.0.1:0",
+            "localhost:8080",
+            "https://127.0.0.1:8080",
+            "",
+        ] {
+            assert!(parse_rtc_http_proxy(value).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn config_discovery_prefers_toml() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config_dir = dir.path().join("skipper");
+        let toml = config_dir.join(CONFIG_TOML_NAME);
+        let json = config_dir.join(LEGACY_JSON_NAME);
+        assert_eq!(resolve_load_path_in(Some(dir.path()), None), None);
+        std::fs::create_dir_all(&config_dir)?;
+        std::fs::write(&json, "{}")?;
+        assert_eq!(resolve_load_path_in(Some(dir.path()), None), Some(json));
+        std::fs::write(&toml, "")?;
+        assert_eq!(resolve_load_path_in(Some(dir.path()), None), Some(toml));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_removed_settings() {
+        for key in ["bar_theme", "auto_update", "monitors", "portal_input"] {
+            assert!(
+                ConfigFile::parse_str(&format!("{key} = \"old\""), Path::new("config.toml"))
+                    .is_err()
+            );
+        }
+    }
+}

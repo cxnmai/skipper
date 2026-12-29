@@ -1,0 +1,369 @@
+pragma ComponentBehavior: Bound
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+import Quickshell
+import Quickshell.Io
+import Quickshell.Wayland
+import "pond" as Pond
+import "pond/minimap" as Minimap
+
+ShellRoot {
+  id: root
+  property string output: Quickshell.env("SKIPPER_OUTPUT")
+  property bool shown: true
+  property bool editing: true
+  property bool menu: false
+  property bool signedIn: false
+  property string account: ""
+  property bool canMic: false
+  property bool hasInk: false
+  property bool systemAudio: false
+  property bool wake: false
+  property string phase: "idle"
+  property bool working: false
+  property bool paused: false
+  property bool mic: false
+  property real level: 0
+  property bool ink: true
+  property string status: ""
+  property string reply: ""
+  property string error: ""
+  property string usage: ""
+  property bool hasHistory: false
+  property string history: ""
+  property bool historyOpen: false
+  property var confirmation: null
+  readonly property bool active: phase === "connecting" || phase === "connected"
+  readonly property bool busy: active || phase === "login"
+  readonly property bool compact: !editing && active && !menu && !confirmation && !error
+  readonly property bool typing: editing && signedIn && !confirmation && phase !== "login"
+  readonly property string caption: paused ? "Paused" : phase === "connecting" ? "Connecting"
+    : phase === "login" ? "Signing in" : working ? "Working" : mic ? "Listening" : "Skipper"
+
+  function send(command, fields = {}) {
+    if (!channel.connected) return
+    fields.command = command
+    channel.write(JSON.stringify(fields) + "\n")
+    channel.flush()
+  }
+  function expand() {
+    shown = true
+    editing = true
+    if (typing) Qt.callLater(() => editor.forceActiveFocus())
+  }
+  function minimize() {
+    menu = false
+    editing = false
+    if (!busy && !wake) shown = false
+  }
+  function submit() {
+    if (typing && editor.text.trim()) send("submit", {text: editor.text.trim()})
+  }
+  function voice() {
+    if (!canMic || !signedIn || confirmation) return
+    send("mic", {enabled: !mic})
+  }
+  function receive(update) {
+    if (update.activate) {
+      const toggle = shown && editing && output === update.activate
+      output = update.activate
+      if (toggle) minimize(); else expand()
+    }
+    if (update.state) {
+      phase = update.state
+      if (phase === "idle") {
+        mic = working = paused = false
+        level = 0
+        status = ""
+        confirmation = null
+        expand()
+      } else if (phase === "connecting" || phase === "login") {
+        error = reply = status = ""
+        menu = editing = false
+        shown = true
+      }
+    }
+    if (update.submitted) {
+      editor.clear()
+      error = reply = status = ""
+      menu = editing = false
+      working = true
+    }
+    for (const key of ["signedIn", "account", "canMic", "systemAudio", "wake", "hasInk", "mic", "ink", "paused", "working", "level", "status", "usage", "reply", "confirmation", "hasHistory", "history"])
+      if (key in update) root[key] = update[key]
+    if ("error" in update) error = update.error || ""
+    if (update.confirmation || error) { shown = true; menu = false }
+    if (update.mic) editing = false
+    if (update.signedIn && shown) expand()
+    if (update.status) statusTimeout.restart()
+  }
+
+  Socket {
+    id: channel
+    path: Quickshell.env("SKIPPER_SOCKET")
+    connected: true
+    onConnectionStateChanged: if (!connected) Qt.quit()
+    parser: SplitParser { onRead: data => root.receive(JSON.parse(data)) }
+  }
+  Timer { id: statusTimeout; interval: 6500; onTriggered: if (root.phase !== "login") root.status = "" }
+  onMenuChanged: if (!menu) historyOpen = false
+
+  component LabelText: Text {
+    color: Pond.Theme.colors.text
+    font.family: Pond.Theme.fontFamily
+    font.pixelSize: 14
+    textFormat: Text.PlainText
+    verticalAlignment: Text.AlignVCenter
+  }
+  component Action: AbstractButton {
+    id: action
+    required property string label
+    property bool primary: false
+    Accessible.name: label
+    hoverEnabled: true
+    implicitWidth: contentItem.implicitWidth + 24
+    implicitHeight: 32
+    focusPolicy: Qt.TabFocus
+    HoverHandler { cursorShape: Qt.PointingHandCursor }
+    background: Rectangle {
+      radius: 16
+      color: action.primary ? Pond.PanelStyle.accent : action.hovered ? Pond.PanelStyle.controlHover : Pond.PanelStyle.controlFill
+      opacity: action.down ? 0.65 : 1
+      border.color: Pond.PanelStyle.accent
+      border.width: action.visualFocus ? 1 : 0
+      Behavior on color { ColorAnimation { duration: Pond.PanelStyle.controlDuration } }
+    }
+    contentItem: LabelText {
+      text: action.label
+      font.pixelSize: 13
+      font.weight: Font.Medium
+      horizontalAlignment: Text.AlignHCenter
+      color: action.primary ? Pond.PanelStyle.accentText : Pond.Theme.colors.text
+    }
+  }
+
+  PanelWindow {
+    id: window
+    screen: Quickshell.screens.find(s => s.name === root.output) ?? Quickshell.screens[0]
+    anchors.top: true
+    implicitWidth: Math.min(548, screen.width)
+    implicitHeight: Math.ceil(Pond.Theme.sidebarOuterMargin + panel.height + 60)
+    color: "transparent"
+    visible: reveal > 0
+    WlrLayershell.namespace: "skipper"
+    WlrLayershell.layer: WlrLayer.Overlay
+    WlrLayershell.exclusionMode: ExclusionMode.Ignore
+    // niri drops focus on an Exclusive → OnDemand transition. Release it
+    // when the composer closes, before the agent starts sending input.
+    WlrLayershell.keyboardFocus: !root.shown ? WlrKeyboardFocus.None
+        : root.typing ? WlrKeyboardFocus.Exclusive
+        : root.menu || root.confirmation ? WlrKeyboardFocus.OnDemand : WlrKeyboardFocus.None
+    mask: Region { item: panel; radius: panel.radius }
+    BackgroundEffect.blurRegion: Pond.Theme.translucent ? panel.blurRegion : null
+    property real reveal: 0
+    Component.onCompleted: reveal = Qt.binding(() => root.shown ? 1 : 0)
+    Behavior on reveal { Pond.Motion { duration: Pond.PanelStyle.openDuration } }
+
+    Pond.Shadow {
+      anchors.fill: panel
+      opacity: panel.opacity
+      cornerRadius: panel.radius
+      shadows: Pond.PanelStyle.frontShadows
+    }
+    Pond.PanelBackground {
+      id: panel
+      anchors.horizontalCenter: parent.horizontalCenter
+      y: Pond.Theme.sidebarOuterMargin - 54 * (1 - window.reveal)
+      opacity: window.reveal
+      width: Math.min(window.width - 22, root.compact && !detail.visible
+          ? (root.mic ? 292 : 258) : root.signedIn || root.menu || detail.visible ? 424 : 330)
+      height: 52 + (detail.visible ? detail.implicitHeight + 14 : 0)
+      radius: height > 56 ? Pond.PanelStyle.radius : 26
+      Behavior on width { Pond.Motion {} }
+      Behavior on height { Pond.Motion { duration: Pond.PanelStyle.openDuration } }
+      Behavior on radius { Pond.HoverAnimation {} }
+      Keys.onPressed: event => {
+        if (event.key === Qt.Key_Escape) {
+          if (root.confirmation) root.send("confirm", {id:root.confirmation.id, approved:false})
+          else if (root.menu) root.menu = false
+          else if (editor.text) editor.clear()
+          else root.minimize()
+        } else if (event.key === Qt.Key_D && (event.modifiers & Qt.ControlModifier)) root.voice()
+        else return
+        event.accepted = true
+      }
+      RowLayout {
+        id: bar
+        anchors { left: parent.left; right: parent.right; top: parent.top; leftMargin: 6; rightMargin: 9 }
+        height: 52
+        spacing: 4
+        AbstractButton {
+          id: badge
+          implicitWidth: 40; implicitHeight: 40
+          Accessible.name: "Skipper menu"
+          hoverEnabled: true
+          focusPolicy: Qt.TabFocus
+          HoverHandler { cursorShape: Qt.PointingHandCursor }
+          background: Rectangle { radius: 20; color: badge.hovered || root.menu ? Pond.PanelStyle.controlHover : "transparent" }
+          contentItem: Item {
+            Minimap.TerminalIndicator {
+              anchors.centerIn: parent
+              loaderVariant: 3
+              dotState: root.confirmation || root.error || root.paused ? "attention" : root.working || root.phase === "connecting" || root.phase === "login" ? "working" : "read"
+              scale: badge.hovered ? 1.28 : 1.12
+              Behavior on scale { Pond.HoverAnimation {} }
+            }
+          }
+          onClicked: if (!root.confirmation) root.menu = !root.menu
+        }
+        Item {
+          Layout.fillWidth: true
+          Layout.fillHeight: true
+          clip: true
+          LabelText {
+            anchors.fill: parent
+            visible: !root.typing || !editor.text
+            text: root.confirmation ? "Review action" : root.typing ? (root.active ? "Add a follow-up" : "Ask Skipper") : root.caption
+            font.pixelSize: 16
+            font.weight: root.typing ? Font.Normal : Font.Medium
+            opacity: root.typing ? 0.64 : 1
+            elide: Text.ElideRight
+          }
+          TextInput {
+            id: editor
+            anchors.fill: parent
+            visible: root.typing
+            focus: visible
+            font.family: Pond.Theme.fontFamily
+            font.pixelSize: 16
+            verticalAlignment: TextInput.AlignVCenter
+            color: Pond.Theme.colors.text
+            selectionColor: Pond.Theme.colors.selection
+            selectedTextColor: Pond.PanelStyle.accentText
+            maximumLength: 12000
+            Accessible.name: "Ask Skipper"
+            onAccepted: root.submit()
+            onTextEdited: root.error = ""
+          }
+          MouseArea {
+            anchors.fill: parent
+            visible: !root.typing && root.active && !root.confirmation
+            cursorShape: Qt.IBeamCursor
+            onClicked: root.expand()
+          }
+        }
+        Row {
+          visible: root.mic && !root.confirmation
+          spacing: 2
+          Layout.rightMargin: 4
+          Repeater {
+            model: 5
+            Rectangle {
+              required property int index
+              anchors.verticalCenter: parent.verticalCenter
+              width: 3; radius: 1.5
+              height: 4 + Math.min(1, root.level * 2.6) * [7, 13, 20, 11, 6][index]
+              color: Pond.PanelStyle.accent
+              Behavior on height { Pond.HoverAnimation { duration: 75 } }
+            }
+          }
+        }
+        Action {
+          label: "Sign in with ChatGPT"
+          visible: !root.signedIn && root.phase === "idle"
+          onClicked: root.send("login")
+        }
+        Tool {
+          visible: root.signedIn && root.canMic && !root.confirmation && root.phase !== "login"
+          label: root.mic ? "Mute microphone" : "Use voice"
+          glyph: root.mic ? "assets/mic-live.svg" : "assets/mic.svg"
+          highlight: root.mic
+          onClicked: root.voice()
+        }
+        Tool {
+          visible: root.typing && editor.text.trim().length > 0
+          label: "Send"
+          glyph: "assets/send.svg"
+          highlight: true
+          onClicked: root.submit()
+        }
+        Tool {
+          visible: root.phase === "connected" && !root.confirmation
+          label: root.paused ? "Resume actions" : "Pause actions"
+          glyph: root.paused ? "assets/play.svg" : "assets/pause.svg"
+          onClicked: root.send("pause", {paused:!root.paused})
+        }
+        Tool {
+          visible: root.busy
+          label: root.active ? "Stop session" : "Cancel sign-in"
+          glyph: "assets/stop.svg"
+          onClicked: root.send("stop")
+        }
+        Tool {
+          visible: !root.busy || (root.editing && !root.confirmation)
+          label: root.busy ? "Collapse" : "Close Skipper"
+          fill: "transparent"
+          glyph: "assets/close.svg"
+          onClicked: if (root.busy) root.minimize(); else root.send("quit")
+        }
+      }
+      ColumnLayout {
+        id: detail
+        anchors { left: parent.left; right: parent.right; top: bar.bottom; margins: 14; topMargin: 0 }
+        spacing: 9
+        readonly property string message: root.confirmation ? root.confirmation.title + (root.confirmation.detail ? "\n" + root.confirmation.detail : "")
+            : root.error || root.status || (root.menu ? (root.historyOpen ? root.history : root.usage) : root.editing || !root.hasInk || !root.ink ? root.reply : "")
+        visible: !!message || root.menu || root.wake || root.systemAudio
+        Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Pond.PanelStyle.outline }
+        Flickable {
+          id: messageView
+          visible: !!detail.message
+          Layout.fillWidth: true
+          implicitHeight: Math.min(contentHeight, 158)
+          clip: true
+          contentHeight: messageText.implicitHeight
+          boundsBehavior: Flickable.StopAtBounds
+          ScrollBar.vertical: ScrollBar {}
+          LabelText {
+            id: messageText
+            width: parent.width - 8
+            text: detail.message
+            color: root.error ? Pond.Theme.colors.errorText : Pond.Theme.colors.text
+            wrapMode: Text.Wrap
+            onTextChanged: messageView.contentY = 0
+          }
+        }
+        RowLayout {
+          visible: !!root.confirmation
+          Layout.alignment: Qt.AlignRight
+          Action { label: "Deny"; onClicked: root.send("confirm", {id:root.confirmation.id, approved:false}) }
+          Action { label: "Allow"; primary: true; onClicked: root.send("confirm", {id:root.confirmation.id, approved:true}) }
+        }
+        LabelText {
+          visible: root.wake || root.systemAudio
+          font.family: Pond.Theme.plexFontFamily
+          font.pixelSize: 11
+          text: [root.wake ? "Wake word on" : "", root.systemAudio ? (root.active ? "Sharing system audio" : "System audio enabled") : ""].filter(Boolean).join(" · ")
+        }
+        RowLayout {
+          visible: root.menu && !root.confirmation
+          Layout.fillWidth: true
+          LabelText { text: "Skipper"; font.family: Pond.Theme.titleFontFamily; font.pixelSize: 23 }
+          LabelText { Layout.fillWidth: true; text: root.account; elide: Text.ElideRight; opacity: 0.65; horizontalAlignment: Text.AlignRight }
+        }
+        Flow {
+          Layout.fillWidth: true
+          spacing: 6
+          visible: root.menu && !root.confirmation
+          Action { label: "Usage"; visible: root.signedIn; onClicked: { root.historyOpen = false; root.usage = "Checking usage…"; root.send("usage") } }
+          Action { label: "History"; visible: root.signedIn && root.hasHistory && !root.active; onClicked: { root.historyOpen = true; root.history = "Reading history…"; root.send("history") } }
+          Action { label: "Sign in"; visible: root.signedIn && !root.active; onClicked: root.send("login") }
+          Action { label: "Clear"; visible: root.active; onClicked: { root.send("clear"); root.menu = false } }
+          Action { label: root.ink ? "Hide ink" : "Show ink"; visible: root.active && root.hasInk; onClicked: root.send("ink", {visible:!root.ink}) }
+          Action { label: "Quit"; onClicked: root.send("quit") }
+        }
+      }
+    }
+  }
+}
