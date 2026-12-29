@@ -1,6 +1,20 @@
 # Skipper
 
+<p align="center"><img src="docs/media/skipper.png" width="880" alt="The Skipper bar at the top of a Pond desktop, with “Draw a sailboat by the moon” typed into it"></p>
+
 Skipper is an unofficial [OpenAI Skydive](https://openai.com/index/meet-skydive/) client for **Pond OS on niri**. A native Quickshell panel opens at the top center of your focused display. It follows Pond’s theme and fonts. Skipper’s sailboat rocks while working, raises a pennant when it needs your attention, and lowers its sails when paused.
+
+## See it work
+
+**Draw on your screen.** Type a request, then switch to voice for the follow-up.
+
+![Skipper draws a sailboat and a moon on an empty Pond desktop, then adds shooting stars after a spoken request](docs/media/draw-and-voice.gif)
+
+**Use your apps.** Skipper opens Helium to look up how far away the Moon is, drafts the answer in Discord without sending it, then asks omp in Tern how long the trip would take by sailboat.
+
+![Skipper opens Helium, Discord and Tern through Vicinae and works in each one](docs/media/computer-use.gif)
+
+These are real sessions on Pond, trimmed and slightly sped up in places. Captions show the requests, and private content is blurred.
 
 ## Install on Pond
 
