@@ -40,7 +40,7 @@ Launching again toggles the composer. Placement is built into the layer-shell su
 
 **A live session shares your screen and can control your keyboard and pointer.** Stay present. Pause is not a disconnect: use Stop to end sharing. Voice and optional system audio send audio to the service. Optional wake-word mode listens locally even between sessions. Skydive usage and optional Codex planning can consume account allowances. Session traces and task history can contain sensitive information.
 
-Skydive has its own cursor: a leaf that drifts to wherever it points, leaves ripples behind it, and opens a lily pad on each click. Your cursor stays where you left it. It is borrowed for a moment when Skydive drags or hovers, then put back. Skydive’s clicks still move keyboard focus, so avoid typing while it works.
+Skydive has its own cursor: a leaf that drifts to wherever it points, leaves ripples behind it, and opens a lily pad on each click. It rests where it last pointed until the session ends, then fades. Your cursor stays where you left it. It is borrowed for a moment when Skydive drags or hovers, then put back. Skydive’s clicks still move keyboard focus, so avoid typing while it works.
 
 Skipper opens apps through `vicinae open` rather than toggling a shortcut. It checks that Vicinae is on the captured niri output before typing. Keep the Pond Vicinae service running.
 

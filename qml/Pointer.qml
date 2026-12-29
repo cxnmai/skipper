@@ -10,6 +10,12 @@ import "pond" as Pond
 // and leave the user's cursor where it is, so none of this slows anything down.
 PanelWindow {
   id: window
+  // Whether a session is running, and the display it last pointed at.
+  property bool live: false
+  property bool ink: true
+  property string output
+  // The leaf rests where it last pointed, and a while longer once the session ends.
+  property bool shown: false
   property bool down: false
   property int clicks: 0
   property int drops: 0
@@ -20,14 +26,16 @@ PanelWindow {
 
   // Coordinates are fractions of the display.
   function point(update) {
-    const x = update.x * width, y = update.y * height
-    if (!idle.running) {
-      // Coming back after a pause: drift in from nearby, not across the screen.
+    // The window may still be moving here from another display.
+    const x = update.x * screen.width, y = update.y * screen.height
+    if (!shown) {
+      // Appearing: drift in from nearby, not across the screen.
       follow.enabled = false
       leaf.x = x + 52
       leaf.y = y + 40
       lastDrop = Qt.point(leaf.x, leaf.y)
       follow.enabled = true
+      shown = true
     }
     const dx = x - leaf.x, dy = y - leaf.y
     if (Math.hypot(dx, dy) > 3 && (leaf.toX !== x || leaf.toY !== y)) arrival.restart()
@@ -44,15 +52,21 @@ PanelWindow {
       pads.itemAt(clicks++ % pads.count).open(x, y)
     }
     down = update.down
-    idle.restart()
   }
   function wake() {
-    if (!follow.enabled || !idle.running) return
+    if (!follow.enabled || !shown) return
     if (Math.hypot(leaf.x - lastDrop.x, leaf.y - lastDrop.y) < 38) return
     lastDrop = Qt.point(leaf.x, leaf.y)
     ripples.itemAt(drops++ % ripples.count).spread(leaf.x, leaf.y)
   }
 
+  onOutputChanged: shown = false
+  onLiveChanged: {
+    down = false
+    if (live) linger.stop(); else linger.restart()
+  }
+  screen: Quickshell.screens.find(s => s.name === output) ?? Quickshell.screens[0]
+  visible: ink && (live || leaf.opacity > 0)
   anchors { top: true; bottom: true; left: true; right: true }
   color: "transparent"
   mask: Region {}
@@ -61,7 +75,7 @@ PanelWindow {
   WlrLayershell.exclusionMode: ExclusionMode.Ignore
   WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
 
-  Timer { id: idle; interval: 1800 }
+  Timer { id: linger; interval: 4000; onTriggered: window.shown = false }
   Timer { id: arrival; interval: window.glide }
   QtObject { id: follow; property bool enabled: true }
 
@@ -182,7 +196,7 @@ PanelWindow {
     property real toY: 0
     // The tip marks the spot, so everything turns and shrinks around it.
     transformOrigin: Item.TopLeft
-    opacity: idle.running ? 1 : 0
+    opacity: window.shown ? 1 : 0
     // Both change in one frame. Wait for the pair.
     onXChanged: Qt.callLater(window.wake)
     onYChanged: Qt.callLater(window.wake)

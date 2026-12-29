@@ -70,7 +70,7 @@ ShellRoot {
   }
   function receive(update) {
     if (update.pointer) {
-      output = update.pointer.output ?? output
+      output = pointer.output = update.pointer.output ?? output
       pointer.point(update.pointer)
       return
     }
@@ -99,6 +99,7 @@ ShellRoot {
           agent = error = ""
         } else expand()
       } else if (phase === "connecting" || phase === "login") {
+        pointer.output = output
         error = reply = status = ""
         menu = editing = false
         shown = true
@@ -171,8 +172,8 @@ ShellRoot {
 
   Pointer {
     id: pointer
-    screen: window.screen
-    visible: root.active && root.ink
+    live: root.active
+    ink: root.ink
   }
 
   PanelWindow {
