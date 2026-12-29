@@ -1,0 +1,19 @@
+# Maintainer: cxnmai <https://github.com/cxnmai>
+pkgname=skipper
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Unofficial OpenAI Skydive client for Pond OS on niri'
+arch=(x86_64)
+url='https://github.com/cxnmai/skipper'
+license=('MIT AND BSD-3-Clause')
+depends=(gcc-libs glibc grim hicolor-icon-theme libpulse niri opus quickshell vicinae wtype xdg-utils)
+optdepends=('openai-codex: reuse its login and plan longer tasks')
+options=(!strip !debug)
+source=("$url/releases/download/v$pkgver/$pkgname-$pkgver-x86_64.tar.gz")
+# CI fills this in when it builds the package.
+sha256sums=(SKIP)
+
+package() {
+  install -d "$pkgdir/usr"
+  cp -r "$pkgname-$pkgver"/{bin,share} "$pkgdir/usr/"
+}
