@@ -8,9 +8,9 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
     runtime::Handle,
-    sync::{Notify, mpsc},
+    sync::mpsc,
     task::JoinSet,
-    time::timeout,
+    time::{Instant, sleep_until, timeout},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -24,10 +24,20 @@ use crate::{
     options::Options,
     protocol::Trace,
     session::{ConnectionState, ControlCommand, SessionEvent},
-    single_instance::{self, AcquireOutcome},
+    single_instance::{self, AcquireOutcome, Signal},
     usage,
     wake::{WakeEvent, WakeHandle, WakeKind, WakePhase},
 };
+
+/// How long a panel opened for an agent stays around for its next request.
+const BACKGROUND_LINGER: Duration = Duration::from_secs(30);
+
+/// A request from `skipper mcp`. Closing its connection ends the session.
+#[derive(Deserialize, serde::Serialize)]
+pub(crate) struct AgentRequest {
+    pub client: String,
+    pub text: String,
+}
 
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
@@ -71,15 +81,20 @@ pub async fn run(opts: Options) -> Result<()> {
         current_compositor() == Compositor::Niri,
         "Skipper needs a Pond niri session"
     );
-    let activate = Arc::new(Notify::new());
+    let (signal, signals) = mpsc::unbounded_channel();
     let _instance = if opts.allow_multiple {
         None
     } else {
-        match single_instance::acquire_bar(&opts, &Handle::current())? {
-            AcquireOutcome::ActivatedExisting => return Ok(()),
+        match single_instance::acquire_bar(&opts)? {
+            AcquireOutcome::AlreadyRunning => return Ok(()),
             AcquireOutcome::Primary(mut guard) => {
-                let signal = activate.clone();
-                guard.start_listener(&Handle::current(), Arc::new(move || signal.notify_one()))?;
+                let signal = signal.clone();
+                guard.start_listener(
+                    &Handle::current(),
+                    Arc::new(move |received| {
+                        let _ = signal.send(received);
+                    }),
+                )?;
                 Some(guard)
             }
         }
@@ -95,6 +110,7 @@ pub async fn run(opts: Options) -> Result<()> {
         .arg(shell()?)
         .env("SKIPPER_SOCKET", path)
         .env("SKIPPER_OUTPUT", output_name().await?)
+        .env("SKIPPER_HIDDEN", if opts.background { "1" } else { "" })
         .env_remove("SKIPPER_ACCESS_TOKEN")
         .kill_on_drop(true)
         .spawn()
@@ -108,7 +124,7 @@ pub async fn run(opts: Options) -> Result<()> {
         "Unexpected panel process"
     );
     drop(listener);
-    let result = serve(opts, socket, activate).await;
+    let result = serve(opts, socket, signals).await;
     let _ = child.kill().await;
     result
 }
@@ -120,6 +136,8 @@ struct Active {
 
 enum Event {
     Update(Value),
+    /// Something Skydive did, for the agent that asked.
+    Action(Value),
     Command(Command),
     Ended(Result<()>),
     Login(Result<()>),
@@ -164,7 +182,9 @@ fn start(mut opts: Options, voice: bool, events: mpsc::UnboundedSender<Event>) -
         };
         let forward = async {
             while let Some(update) = updates.recv().await {
-                if let Some(value) = session_update(update) {
+                if let SessionEvent::Action(action) = update {
+                    let _ = events.send(Event::Action(action));
+                } else if let Some(value) = session_update(update) {
                     let _ = events.send(Event::Update(value));
                 }
             }
@@ -175,7 +195,41 @@ fn start(mut opts: Options, voice: bool, events: mpsc::UnboundedSender<Event>) -
     Active { control, cancel }
 }
 
-async fn serve(opts: Options, socket: UnixStream, activate: Arc<Notify>) -> Result<()> {
+/// Relay session updates to an agent, and end the session if it hangs up.
+fn attach(stream: UnixStream, cancel: CancellationToken) -> mpsc::UnboundedSender<Value> {
+    let (updates, mut queue) = mpsc::unbounded_channel::<Value>();
+    tokio::spawn(async move {
+        let (mut read, mut write) = stream.into_split();
+        let forward = async {
+            while let Some(update) = queue.recv().await {
+                if write
+                    .write_all(format!("{update}\n").as_bytes())
+                    .await
+                    .is_err()
+                {
+                    cancel.cancel();
+                    break;
+                }
+            }
+        };
+        let hangup = async {
+            let _ = tokio::io::copy(&mut read, &mut tokio::io::sink()).await;
+            cancel.cancel();
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            () = forward => {}
+            () = hangup => {}
+        }
+    });
+    updates
+}
+
+async fn serve(
+    opts: Options,
+    socket: UnixStream,
+    mut signals: mpsc::UnboundedReceiver<Signal>,
+) -> Result<()> {
     let (read, mut write) = socket.into_split();
     let mut lines = BufReader::new(read).lines();
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -192,6 +246,9 @@ async fn serve(opts: Options, socket: UnixStream, activate: Arc<Notify>) -> Resu
         .await
         .is_signed_in();
     let mut active: Option<Active> = None;
+    let mut agent: Option<mpsc::UnboundedSender<Value>> = None;
+    let mut background = opts.background;
+    let mut linger = Instant::now() + BACKGROUND_LINGER;
     let mut login = None::<CancellationToken>;
     let mut checks = JoinSet::new();
     let cancel_checks = CancellationToken::new();
@@ -212,7 +269,39 @@ async fn serve(opts: Options, socket: UnixStream, activate: Arc<Notify>) -> Resu
         loop {
             let message = tokio::select! {
                 signal = &mut interrupt => return signal,
-                _ = activate.notified() => Event::Update(json!({"activate":output_name().await?})),
+                _ = sleep_until(linger), if background && active.is_none() => return Ok(()),
+                Some(signal) = signals.recv() => match signal {
+                    Signal::Activate => {
+                        background = false;
+                        Event::Update(json!({"activate":output_name().await?}))
+                    }
+                    Signal::Request(line, stream) => {
+                        if !signed_in {
+                            signed_in = auth::inspect_status_for(&opts.accounts).await.is_signed_in();
+                        }
+                        let request = serde_json::from_str::<AgentRequest>(&line);
+                        let refusal = match &request {
+                            Err(_) => Some("Skipper did not understand the request. Update and restart it"),
+                            Ok(_) if active.is_some() || login.is_some() => Some("Skipper is already in use. Wait for the current session to end"),
+                            Ok(_) if !signed_in => Some("Skipper is not signed in. Ask the user to open Skipper and sign in with ChatGPT"),
+                            Ok(_) => None,
+                        };
+                        let (Ok(request), None) = (request, refusal) else {
+                            let _ = attach(stream, CancellationToken::new()).send(json!({"state":"idle","error":refusal}));
+                            continue;
+                        };
+                        if let Some(handle) = &wake { handle.set_phase(WakePhase::Active); }
+                        let session = start(opts.clone().for_agent(), false, tx.clone());
+                        session.control.try_send(ControlCommand::SubmitText(request.text))?;
+                        agent = Some(attach(stream, session.cancel.clone()));
+                        active = Some(session);
+                        // Show the session on the display it is about to control.
+                        Event::Update(json!({
+                            "output": output_name().await?, "agent": request.client,
+                            "state": "connecting", "mic": false, "ink": true, "working": true
+                        }))
+                    }
+                },
                 Some(event) = rx.recv() => event,
                 Some(_) = checks.join_next() => continue,
                 line = lines.next_line() => Event::Command(match line? {
@@ -226,7 +315,12 @@ async fn serve(opts: Options, socket: UnixStream, activate: Arc<Notify>) -> Resu
                     _ => continue,
                 }
             };
-            let value = match message {
+            if let Event::Command(Command::Quit | Command::Stop) = &message
+                && let Some(agent) = &agent
+            {
+                let _ = agent.send(json!({"stopped":true}));
+            }
+            let mut value = match message {
                 Event::Command(command) => match command {
                         Command::Quit => return Ok(()),
                         Command::Stop => {
@@ -303,8 +397,15 @@ async fn serve(opts: Options, socket: UnixStream, activate: Arc<Notify>) -> Resu
                         }
                 },
                 Event::Update(value) => value,
+                Event::Action(action) => {
+                    if let Some(agent) = &agent {
+                        let _ = agent.send(json!({"action":action}));
+                    }
+                    continue;
+                }
                 Event::Ended(result) => {
                     active = None;
+                    linger = Instant::now() + BACKGROUND_LINGER;
                     if let Some(handle) = &wake {handle.set_phase(WakePhase::Standby);}
                     json!({"state":"idle","error":result.err().map(|e|format!("{e:#}"))})
                 }
@@ -314,6 +415,14 @@ async fn serve(opts: Options, socket: UnixStream, activate: Arc<Notify>) -> Resu
                     json!({"state":"idle","signedIn":signed_in,"error":result.err().map(|e|format!("{e:#}"))})
                 }
             };
+            if let Some(updates) = &agent {
+                let _ = updates.send(value.clone());
+                if value["state"] == "idle" {
+                    // The agent reports its own failures.
+                    agent = None;
+                    value["error"] = Value::Null;
+                }
+            }
             buffer.clear();
             serde_json::to_writer(&mut buffer, &value)?;
             buffer.push(b'\n');

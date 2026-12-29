@@ -49,6 +49,38 @@ Skipper opens apps through `vicinae open` rather than toggling a shortcut. It ch
 
 Settings live in `~/.config/skipper/config.toml`; local login state lives in `~/.local/state/skipper/auth.json`. XDG directory overrides are respected. The panel reads Pond’s `pond-interface/theme.json` directly.
 
+## Let other agents use it
+
+`skipper mcp` is an MCP server that gives coding agents one tool, `use_computer`. The agent describes a task, such as filling in a form, and Skydive does it on your desktop.
+
+For [omp](https://github.com/can1357/oh-my-pi), add this to `~/.omp/agent/mcp.json`, then run `/mcp reload`:
+
+```json
+{
+	"mcpServers": {
+		"skipper": { "command": "skipper", "args": ["mcp"], "cwd": "${HOME}" }
+	}
+}
+```
+
+Any other MCP client that starts stdio servers works the same way: run `skipper` with the argument `mcp` inside your Pond session. Sign in to Skipper first.
+
+The agent gets back what Skydive says, a short outline of what it did in each window, and a screenshot of the display once it finishes. For example:
+
+```text
+Done: Registration number SK-4471.
+
+What it did:
+- Helium, "Boat registration": 2 clicks, typed "Ada Lovelace", "Sea Otter", "7.5", pressed Tab ×3, Space
+- Ended on Helium, "Thanks"
+
+Took 4 seconds.
+```
+
+Text is quoted only if it was part of the agent's request. Anything else Skydive types is counted, not shown.
+
+**An agent with this tool can act on your real desktop and signed-in accounts, and it sees the final screenshot.** Tasks appear in the Skipper bar under the agent's name. You can pause or stop them there, and only you can answer approval requests. Agent sessions never use your microphone or system audio, run one at a time, and end with the task. A task stops after 5 minutes unless the agent asks for a different limit, up to 30.
+
 ## Credits and licensing
 
 Skipper is **heavily based on [Freefall](https://github.com/colonelpanic8/freefall/tree/7b194142f26cf52db99bdcad94b4a567e17843cf)** by Ivan Malison. It reuses the Rust session, authentication, WebRTC, audio, niri capture and input, planning, and ink code. Skipper’s application code is distributed under the [MIT license](LICENSE), retaining Freefall’s notice.

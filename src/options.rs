@@ -102,6 +102,12 @@ impl Mode {
     }
 }
 
+#[derive(Clone, Debug, clap::Subcommand)]
+pub enum Subcommand {
+    /// Serve Skipper to other agents as an MCP server on stdin and stdout.
+    Mcp,
+}
+
 #[derive(Clone, Debug, Parser)]
 #[command(
     name = "skipper",
@@ -109,6 +115,8 @@ impl Mode {
     about = "A native Pond OS WebRTC client for Skydive"
 )]
 pub struct Options {
+    #[command(subcommand)]
+    pub command: Option<Subcommand>,
     /// Check local tools, display session, and account access without starting a session.
     #[arg(long, visible_alias = "doctor")]
     pub probe: bool,
@@ -130,6 +138,12 @@ pub struct Options {
     /// Allow launching another interface alongside an already-running one.
     #[arg(long)]
     pub allow_multiple: bool,
+    /// Open hidden for an agent's request and quit once nothing needs the interface.
+    #[arg(long, hide = true, requires = "bar")]
+    pub(crate) background: bool,
+    /// The session belongs to another agent, which is told what Skydive does.
+    #[arg(skip)]
+    pub(crate) agent: bool,
     /// Carry native WebRTC over ICE-TCP through a loopback HTTP CONNECT proxy, e.g. 127.0.0.1:8080
     /// (overrides SKIPPER_RTC_HTTP_PROXY and config.toml).
     #[arg(long, value_name = "HOST:PORT")]
@@ -407,6 +421,17 @@ impl Options {
         let mic = self.mic()
             && (self.prompt().trim().is_empty() || self.mic || self.session_mic == Some(true));
         !self.planner_enabled() && (mic || self.bar || self.interactive)
+    }
+
+    /// Settings for a request from another agent, which directs Skydive itself
+    /// and reads its answer from on-screen labels. No audio is shared.
+    pub(crate) fn for_agent(mut self) -> Self {
+        self.session_mic = Some(false);
+        self.session_system_audio = Some(false);
+        self.session_overlay = Some(true);
+        self.no_planner = true;
+        self.agent = true;
+        self
     }
 
     pub fn set_mic(&mut self, enabled: bool) {

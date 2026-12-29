@@ -4,7 +4,7 @@ use skipper::{
     auth,
     backend::Backend,
     eprintln,
-    options::Options,
+    options::{Options, Subcommand},
     println,
     protocol::{self, Trace},
 };
@@ -13,6 +13,9 @@ use std::{io::IsTerminal, process::ExitCode};
 async fn run(mut opts: Options) -> Result<()> {
     opts.load_session_config()?;
     opts.validate()?;
+    if let Some(Subcommand::Mcp) = opts.command {
+        return skipper::mcp::serve(opts).await;
+    }
     if opts.demo {
         return skipper::demo::run(&opts).await;
     }
@@ -69,6 +72,9 @@ async fn main() -> ExitCode {
     }
     if opts.bar {
         skipper::output::enable_bar_mode();
+    }
+    if opts.command.is_some() {
+        skipper::output::reserve_stdout();
     }
     match run(opts).await {
         Ok(()) => ExitCode::SUCCESS,

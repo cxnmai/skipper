@@ -37,6 +37,16 @@ impl Stream {
     }
 }
 
+static STDOUT_RESERVED: AtomicBool = AtomicBool::new(false);
+
+/// Send `println!` output to stderr, leaving stdout to a protocol such as MCP.
+/// The macros only reach these writers in bar mode, whose handling of closed
+/// pipes also suits a server that its client may drop.
+pub fn reserve_stdout() {
+    STDOUT_RESERVED.store(true, Ordering::Release);
+    enable_bar_mode();
+}
+
 /// Enable broken-pipe suppression and null redirection for `--bar` mode.
 pub fn enable_bar_mode() {
     BAR_OUTPUT.store(true, Ordering::Release);
@@ -106,6 +116,9 @@ where
 
 #[doc(hidden)]
 pub fn write_stdout(args: fmt::Arguments<'_>) {
+    if STDOUT_RESERVED.load(Ordering::Acquire) {
+        return write_stderr(args);
+    }
     let result = {
         let mut stdout = io::stdout().lock();
         write_stream_args(&mut stdout, args, false)
@@ -115,6 +128,9 @@ pub fn write_stdout(args: fmt::Arguments<'_>) {
 
 #[doc(hidden)]
 pub fn write_stdout_line(args: fmt::Arguments<'_>) {
+    if STDOUT_RESERVED.load(Ordering::Acquire) {
+        return write_stderr_line(args);
+    }
     let result = {
         let mut stdout = io::stdout().lock();
         write_stream_args(&mut stdout, args, true)
@@ -124,6 +140,9 @@ pub fn write_stdout_line(args: fmt::Arguments<'_>) {
 
 #[doc(hidden)]
 pub fn write_stdout_newline() {
+    if STDOUT_RESERVED.load(Ordering::Acquire) {
+        return write_stderr_newline();
+    }
     let result = {
         let mut stdout = io::stdout().lock();
         write_stream_newline(&mut stdout)

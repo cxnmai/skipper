@@ -10,7 +10,7 @@ import "pond" as Pond
 ShellRoot {
   id: root
   property string output: Quickshell.env("SKIPPER_OUTPUT")
-  property bool shown: true
+  property bool shown: Quickshell.env("SKIPPER_HIDDEN") !== "1"
   property bool editing: true
   property bool menu: false
   property bool signedIn: false
@@ -33,12 +33,16 @@ ShellRoot {
   property string history: ""
   property bool historyOpen: false
   property var confirmation: null
+  property string agent: ""
+  // How the panel looked before an agent's request took it over.
+  property var before: null
   readonly property bool active: phase === "connecting" || phase === "connected"
   readonly property bool busy: active || phase === "login"
   readonly property bool compact: !editing && active && !menu && !confirmation && !error
   readonly property bool typing: editing && signedIn && !confirmation && phase !== "login"
   readonly property string caption: paused ? "Paused" : phase === "connecting" ? "Connecting"
-    : phase === "login" ? "Signing in" : working ? "Working" : mic ? "Listening" : "Skipper"
+    : phase === "login" ? "Signing in" : agent ? "Working for " + agent
+    : working ? "Working" : mic ? "Listening" : "Skipper"
 
   function send(command, fields = {}) {
     if (!channel.connected) return
@@ -49,6 +53,7 @@ ShellRoot {
   function expand() {
     shown = true
     editing = true
+    if (before) before = {shown, editing}
     if (typing) Qt.callLater(() => editor.forceActiveFocus())
   }
   function minimize() {
@@ -69,6 +74,11 @@ ShellRoot {
       output = update.activate
       if (toggle) minimize(); else expand()
     }
+    if (update.agent) {
+      output = update.output
+      agent = update.agent
+      before = {shown, editing}
+    }
     if (update.state) {
       phase = update.state
       if (phase === "idle") {
@@ -76,7 +86,13 @@ ShellRoot {
         level = 0
         status = ""
         confirmation = null
-        expand()
+        if (before) {
+          shown = before.shown
+          // Don't flash the composer while the panel fades out.
+          if (shown) editing = before.editing
+          before = null
+          agent = error = ""
+        } else expand()
       } else if (phase === "connecting" || phase === "login") {
         error = reply = status = ""
         menu = editing = false
@@ -94,11 +110,12 @@ ShellRoot {
     if ("error" in update) error = update.error || ""
     if (update.confirmation || error) { shown = true; menu = false }
     if (update.mic) editing = false
-    if (update.signedIn && shown) expand()
+    // An agent's request can arrive first. Its session must keep the keyboard.
+    if (update.signedIn && shown && phase === "idle") expand()
     if (update.status) statusTimeout.restart()
     // Many requests end without a `computer.stop`. A new request keeps
     // "Working" up until its first command arrives.
-    if (update.submitted) quiet.stop()
+    if (update.submitted || update.agent) quiet.stop()
     else if (update.working) quiet.restart()
   }
 
@@ -193,7 +210,7 @@ ShellRoot {
       y: Pond.Theme.sidebarOuterMargin - 54 * (1 - window.reveal)
       opacity: window.reveal
       width: Math.min(window.width - 22, root.compact && !detail.visible
-          ? (root.mic ? 292 : 258) : root.signedIn || root.menu || detail.visible ? 424 : 330)
+          ? (root.mic ? 292 : 258) + (root.agent ? 96 : 0) : root.signedIn || root.menu || detail.visible ? 424 : 330)
       height: 52 + (detail.visible ? detail.implicitHeight + 14 : 0)
       radius: height > 56 ? Pond.PanelStyle.radius : 26
       Behavior on width { Pond.Motion {} }

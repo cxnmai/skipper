@@ -340,6 +340,8 @@ pub enum SessionEvent {
     Debug(String),
     ActionsPaused(bool),
     Working(bool),
+    /// A finished command, for the agent that sent the request.
+    Action(Value),
     OverlayVisible(bool),
     MicLevel(f32),
     Cleared,
@@ -581,6 +583,23 @@ pub fn stats(trace: &Trace, event: &Value) {
         event["rx_peak"],
         event["rx_samples"]
     );
+}
+
+/// The parts of a command that say what was done, without coordinates or ink.
+fn action_event(kind: &str, cmd: &Value, ok: bool) -> Value {
+    if ink::is_drawing(kind) {
+        return json!({"type":"draw", "ok":ok});
+    }
+    let mut action = json!({"type":kind, "ok":ok});
+    for field in ["text", "key", "character", "keys", "name", "button"] {
+        if let Some(value) = cmd.get(field) {
+            action[field] = value.clone();
+        }
+    }
+    if kind == "computer.confirm" {
+        action["title"] = confirm_title(cmd).into();
+    }
+    action
 }
 
 /// Describes a command for the log without revealing what it types or writes.
@@ -1480,6 +1499,13 @@ impl Session<'_> {
                                 },
                                 began.elapsed().as_millis()
                             ));
+                        }
+                        if self.opts.agent && !is_wait && !reply {
+                            self.notify(SessionEvent::Action(action_event(
+                                kind,
+                                cmd,
+                                result.is_ok(),
+                            )));
                         }
                         let reply_text = if reply { cmd["text"].as_str() } else { None };
                         if !superseded

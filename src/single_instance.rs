@@ -3,7 +3,8 @@
 //! Prevents accidental duplicate control bars while allowing non-bar CLI commands,
 //! `--allow-multiple`, and invocations with distinct `--config` files to run
 //! independently. When a second matching `--bar` process launches, it signals the
-//! existing bar to show and focus its window and exits cleanly.
+//! existing bar to show and focus its window and exits cleanly. `skipper mcp` sends
+//! its requests through the same socket.
 
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
@@ -11,21 +12,30 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use sha2::{Digest, Sha256};
-use tokio::runtime::Handle;
+use tokio::{net::UnixStream, runtime::Handle};
 
 use crate::config::{CONFIG_TOML_NAME, LEGACY_JSON_NAME, default_config_dir};
 use crate::options::Options;
 
 const ACTIVATE_CMD: &[u8] = b"show\n";
 const ACTIVATE_ACK: &[u8] = b"ok\n";
+const MAX_REQUEST_BYTES: u64 = 256 * 1024;
+
+/// What another process asked the running bar to do.
+pub enum Signal {
+    Activate,
+    /// A line of JSON, and the connection to answer it on.
+    Request(String, UnixStream),
+}
 const DEFAULT_INSTANCE_KEY: &str = "bar";
 
 /// Outcome of attempting to acquire the single-instance guard for `--bar`.
 pub enum AcquireOutcome {
     /// This process owns the instance slot and should launch the control bar.
     Primary(InstanceGuard),
-    /// Another matching `--bar` instance is already running and was signaled to activate.
-    ActivatedExisting,
+    /// Another matching `--bar` instance is already running. It was signaled to
+    /// activate unless this launch is a background one.
+    AlreadyRunning,
 }
 
 /// Computes the single-instance scope key for a `--bar` launch.
@@ -159,19 +169,22 @@ pub(crate) fn unix_runtime_dir_from(
 }
 
 /// Acquire the single-instance guard for a `--bar` launch.
-pub fn acquire_bar(opts: &Options, runtime: &Handle) -> Result<AcquireOutcome> {
-    let key = bar_instance_key(opts);
-    acquire_with_key(&key, runtime)
+pub fn acquire_bar(opts: &Options) -> Result<AcquireOutcome> {
+    unix_impl::acquire_in_dir(&runtime_dir(), &bar_instance_key(opts), !opts.background)
 }
 
-pub(crate) fn acquire_with_key(key: &str, _runtime: &Handle) -> Result<AcquireOutcome> {
-    let uid = rustix::process::getuid().as_raw();
-    let dir = unix_runtime_dir_from(
+/// Connect to the bar that a `--bar` launch with these options would activate.
+pub(crate) async fn connect(opts: &Options) -> Result<UnixStream> {
+    let path = unix_impl::socket_path(&runtime_dir(), &bar_instance_key(opts))?;
+    Ok(UnixStream::connect(path).await?)
+}
+
+fn runtime_dir() -> PathBuf {
+    unix_runtime_dir_from(
         std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
         &std::env::temp_dir(),
-        uid,
-    );
-    unix_impl::acquire_in_dir(&dir, key)
+        rustix::process::getuid().as_raw(),
+    )
 }
 
 pub struct InstanceGuard {
@@ -179,13 +192,13 @@ pub struct InstanceGuard {
 }
 
 impl InstanceGuard {
-    /// Start serving activation signals from future secondary launches.
+    /// Start serving signals from future secondary launches and `skipper mcp`.
     pub fn start_listener(
         &mut self,
         runtime: &Handle,
-        on_activate: Arc<dyn Fn() + Send + Sync>,
+        on_signal: Arc<dyn Fn(Signal) + Send + Sync>,
     ) -> Result<()> {
-        self.inner.start_listener(runtime, on_activate)
+        self.inner.start_listener(runtime, on_signal)
     }
 }
 
@@ -199,12 +212,14 @@ mod unix_impl {
     use std::time::Duration;
 
     use anyhow::{Context, Result, anyhow, bail};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixListener as TokioUnixListener;
     use tokio::runtime::Handle;
     use tokio::task::JoinHandle;
 
-    use super::{ACTIVATE_ACK, ACTIVATE_CMD, AcquireOutcome, InstanceGuard};
+    use super::{
+        ACTIVATE_ACK, ACTIVATE_CMD, AcquireOutcome, InstanceGuard, MAX_REQUEST_BYTES, Signal,
+    };
 
     // Linux `sockaddr_un.sun_path` is 108 bytes including trailing NUL.
     const MAX_UNIX_SOCKET_PATH_BYTES: usize = 100;
@@ -232,7 +247,7 @@ mod unix_impl {
         pub(super) fn start_listener(
             &mut self,
             runtime: &Handle,
-            on_activate: Arc<dyn Fn() + Send + Sync>,
+            on_signal: Arc<dyn Fn(Signal) + Send + Sync>,
         ) -> Result<()> {
             let Some(std_listener) = self.listener.take() else {
                 return Ok(());
@@ -242,21 +257,31 @@ mod unix_impl {
                 .context("Attaching single-instance Unix socket to Tokio runtime")?;
             let task = runtime.spawn(async move {
                 loop {
-                    let Ok((mut stream, _)) = listener.accept().await else {
+                    let Ok((stream, _)) = listener.accept().await else {
                         break;
                     };
-                    let on_activate = on_activate.clone();
+                    let on_signal = on_signal.clone();
                     tokio::spawn(async move {
-                        let mut buf = [0u8; 64];
-                        let _ = tokio::time::timeout(Duration::from_secs(1), stream.read(&mut buf))
-                            .await;
+                        let mut reader = BufReader::new(stream).take(MAX_REQUEST_BYTES);
+                        let mut line = String::new();
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(1),
+                            reader.read_line(&mut line),
+                        )
+                        .await;
+                        // A client sends one line, so nothing is left in the buffer.
+                        let mut stream = reader.into_inner().into_inner();
+                        if line.starts_with('{') {
+                            on_signal(Signal::Request(line, stream));
+                            return;
+                        }
                         let _ = tokio::time::timeout(
                             Duration::from_secs(1),
                             stream.write_all(ACTIVATE_ACK),
                         )
                         .await;
                         let _ = stream.shutdown().await;
-                        on_activate();
+                        on_signal(Signal::Activate);
                     });
                 }
             });
@@ -315,6 +340,10 @@ mod unix_impl {
         let fallback = std::env::temp_dir().join(format!("ff-{uid}"));
         ensure_private_dir(&fallback)?;
         Ok(fallback)
+    }
+
+    pub(super) fn socket_path(preferred: &Path, key: &str) -> Result<PathBuf> {
+        Ok(resolve_socket_dir(preferred, key)?.join(format!("{key}.sock")))
     }
 
     fn bind_primary(mut lock_file: File, sock_path: PathBuf) -> Result<AcquireOutcome> {
@@ -387,7 +416,11 @@ mod unix_impl {
         ))
     }
 
-    pub(crate) fn acquire_in_dir(preferred_dir: &Path, key: &str) -> Result<AcquireOutcome> {
+    pub(crate) fn acquire_in_dir(
+        preferred_dir: &Path,
+        key: &str,
+        activate: bool,
+    ) -> Result<AcquireOutcome> {
         let dir = resolve_socket_dir(preferred_dir, key)?;
         let lock_path = dir.join(format!("{key}.lock"));
         let sock_path = dir.join(format!("{key}.sock"));
@@ -404,8 +437,8 @@ mod unix_impl {
         match lock_file.try_lock() {
             Ok(()) => bind_primary(lock_file, sock_path),
             Err(TryLockError::WouldBlock) => {
-                if signal_existing(&sock_path).is_ok() {
-                    return Ok(AcquireOutcome::ActivatedExisting);
+                if !activate || signal_existing(&sock_path).is_ok() {
+                    return Ok(AcquireOutcome::AlreadyRunning);
                 }
                 // The prior primary may have been exiting while we retried; try once more.
                 match lock_file.try_lock() {
@@ -509,25 +542,41 @@ mod tests {
         assert!(stale_sock.exists());
 
         // Primary recovers the stale socket cleanly.
-        let mut guard = match unix_impl::acquire_in_dir(&dir, "bar")? {
+        let mut guard = match unix_impl::acquire_in_dir(&dir, "bar", true)? {
             AcquireOutcome::Primary(g) => g,
-            AcquireOutcome::ActivatedExisting => panic!("expected primary acquisition"),
+            AcquireOutcome::AlreadyRunning => panic!("expected primary acquisition"),
         };
         let activations = Arc::new(AtomicUsize::new(0));
         let counter = activations.clone();
+        let (requests, mut received) = tokio::sync::mpsc::unbounded_channel();
         guard.start_listener(
             &runtime,
-            Arc::new(move || {
-                counter.fetch_add(1, Ordering::SeqCst);
+            Arc::new(move |signal| match signal {
+                Signal::Activate => {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
+                Signal::Request(line, stream) => {
+                    let _ = requests.send((line, stream));
+                }
             }),
         )?;
 
+        // Neither a background launch nor a request brings the bar forward.
+        let background = unix_impl::acquire_in_dir(&dir, "bar", false)?;
+        assert!(matches!(background, AcquireOutcome::AlreadyRunning));
+        let mut client = UnixStream::connect(unix_impl::socket_path(&dir, "bar")?).await?;
+        tokio::io::AsyncWriteExt::write_all(&mut client, b"{\"task\":\"x\"}\n").await?;
+        let (line, _stream) = received.recv().await.unwrap();
+        assert_eq!(line, "{\"task\":\"x\"}\n");
+        assert_eq!(activations.load(Ordering::SeqCst), 0);
+
         // Secondary launch activates the existing instance instead of starting a duplicate.
         let dir_for_second = dir.clone();
-        let second =
-            tokio::task::spawn_blocking(move || unix_impl::acquire_in_dir(&dir_for_second, "bar"))
-                .await??;
-        assert!(matches!(second, AcquireOutcome::ActivatedExisting));
+        let second = tokio::task::spawn_blocking(move || {
+            unix_impl::acquire_in_dir(&dir_for_second, "bar", true)
+        })
+        .await??;
+        assert!(matches!(second, AcquireOutcome::AlreadyRunning));
 
         // Wait briefly for the async listener to invoke the callback.
         for _ in 0..40 {
@@ -539,14 +588,14 @@ mod tests {
         assert_eq!(activations.load(Ordering::SeqCst), 1);
 
         // A distinct config scope can acquire independently alongside the first.
-        let other = unix_impl::acquire_in_dir(&dir, "bar-other")?;
+        let other = unix_impl::acquire_in_dir(&dir, "bar-other", true)?;
         assert!(matches!(other, AcquireOutcome::Primary(_)));
 
         // Dropping the primary releases the lock and cleans up its socket.
         drop(guard);
         assert!(!dir.join("bar.sock").exists());
 
-        let reacquired = unix_impl::acquire_in_dir(&dir, "bar")?;
+        let reacquired = unix_impl::acquire_in_dir(&dir, "bar", true)?;
         assert!(matches!(reacquired, AcquireOutcome::Primary(_)));
         Ok(())
     }

@@ -686,6 +686,15 @@ impl Source {
         }
     }
 }
+/// A JPEG of the focused output, at the size Skydive sees.
+pub(crate) async fn screenshot() -> Result<bytes::Bytes> {
+    let monitor = Monitor::detect(current_compositor()).await?;
+    capture_grim(&monitor, None, None, FrameEncoding::Jpeg)
+        .await?
+        .context("Empty frame")?
+        .into_jpeg_bytes()
+}
+
 fn grim_command() -> tokio::process::Command {
     let mut cmd = command("grim");
     cmd.args(["-c", "-t", "jpeg", "-q", "75"]);
