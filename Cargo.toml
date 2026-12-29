@@ -63,3 +63,5 @@ tokio = { version = "1", features = ["test-util"] }
 [profile.dev]
 debug = 0
 
+[profile.release]
+strip = true
