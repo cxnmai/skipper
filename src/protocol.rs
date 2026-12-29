@@ -131,6 +131,9 @@ impl Screen {
             } else {
                 context.push_str(r" Enabled drawing tools: pen, pen2, pen3, pen4, pen5, pen6, pen7, text1, eraser. Use pen for outlines and boxes, and text1 for visible labels. Write formulas in text1 as LaTeX between \( and \), such as \(\frac{a}{b}\). They are drawn as equations. Do not type LaTeX into an app unless asked. Answer spoken or typed questions on screen with a brief, readable text1 ink reply. Leave room for the reply and keep it visible until the next request.");
             }
+            if opts.bar {
+                context.push_str(" Skipper shows your cursor as a lavender leaf whose tip is the exact point. Ripples and green lily pads mark where it has been and clicked, and fade by themselves. They are not part of any app. Ignore them and do not wait for them.");
+            }
             if opts.has_local_actions() {
                 opts.actions.describe(&mut context);
             } else {
