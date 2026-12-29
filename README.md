@@ -14,8 +14,6 @@ Skipper is an unofficial [OpenAI Skydive](https://openai.com/index/meet-skydive/
 
 ![Skipper opens Helium, Discord and Tern through Vicinae and works in each one](docs/media/computer-use.gif)
 
-These are real sessions on Pond, trimmed and slightly sped up in places. Captions show the requests, and private content is blurred.
-
 ## Install on Pond
 
 Build with Rust (edition 2024), Cargo, [just](https://just.systems), a C/C++ toolchain, pkg-config, Opus and libxkbcommon. Run inside Pond with Quickshell (`qs`), niri, Vicinae, `grim`, `wtype`, and PipeWire’s PulseAudio tools (`pacat`, `pactl`). Pond supplies Onest, Pond Gramercy and IBM Plex Mono. Fonts are not bundled.
