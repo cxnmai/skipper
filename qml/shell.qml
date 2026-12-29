@@ -6,7 +6,6 @@ import Quickshell
 import Quickshell.Io
 import Quickshell.Wayland
 import "pond" as Pond
-import "pond/minimap" as Minimap
 
 ShellRoot {
   id: root
@@ -219,11 +218,13 @@ ShellRoot {
           HoverHandler { cursorShape: Qt.PointingHandCursor }
           background: Rectangle { radius: 20; color: badge.hovered || root.menu ? Pond.PanelStyle.controlHover : "transparent" }
           contentItem: Item {
-            Minimap.TerminalIndicator {
+            Sailboat {
               anchors.centerIn: parent
-              loaderVariant: 3
-              dotState: root.confirmation || root.error || root.paused ? "attention" : root.working || root.phase === "connecting" || root.phase === "login" ? "working" : "read"
-              scale: badge.hovered ? 1.28 : 1.12
+              activity: root.confirmation || root.error ? Sailboat.Attention
+                  : root.paused ? Sailboat.Paused
+                  : root.working || root.phase === "connecting" || root.phase === "login" ? Sailboat.Working
+                  : Sailboat.Ready
+              scale: badge.hovered ? 1.08 : 0.92
               Behavior on scale { Pond.HoverAnimation {} }
             }
           }
