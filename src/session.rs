@@ -1355,7 +1355,9 @@ impl Session<'_> {
                         }
                         // `stop` finishes a request, `hangup` ends the session.
                         let finished = kind == "computer.stop";
-                        if self.opts.bar && !matches!(kind, "computer.wait" | "computer.sleep") {
+                        let reports_work =
+                            self.opts.bar && !matches!(kind, "computer.wait" | "computer.sleep");
+                        if reports_work {
                             self.notify(SessionEvent::Working(!finished));
                         }
                         stop |= kind == "computer.hangup"
@@ -1461,6 +1463,10 @@ impl Session<'_> {
                         }
                         if working {
                             self.set_working(false);
+                        }
+                        if reports_work && !finished {
+                            // Restart the panel's quiet period once a slow command is done.
+                            self.notify(SessionEvent::Working(true));
                         }
                         results.push(protocol::result(id, self.start, result.is_ok()));
                         if !is_wait || result.is_err() {

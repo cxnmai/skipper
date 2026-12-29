@@ -96,6 +96,10 @@ ShellRoot {
     if (update.mic) editing = false
     if (update.signedIn && shown) expand()
     if (update.status) statusTimeout.restart()
+    // Many requests end without a `computer.stop`. A new request keeps
+    // "Working" up until its first command arrives.
+    if (update.submitted) quiet.stop()
+    else if (update.working) quiet.restart()
   }
 
   Socket {
@@ -105,6 +109,7 @@ ShellRoot {
     onConnectionStateChanged: if (!connected) Qt.quit()
     parser: SplitParser { onRead: data => root.receive(JSON.parse(data)) }
   }
+  Timer { id: quiet; interval: 4000; onTriggered: root.working = false }
   Timer { id: statusTimeout; interval: 6500; onTriggered: if (root.phase !== "login") root.status = "" }
   onMenuChanged: if (!menu) historyOpen = false
 
