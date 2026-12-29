@@ -160,7 +160,19 @@ ShellRoot {
         : root.typing ? WlrKeyboardFocus.Exclusive
         : root.menu || root.confirmation ? WlrKeyboardFocus.OnDemand : WlrKeyboardFocus.None
     mask: Region { item: panel; radius: panel.radius }
-    BackgroundEffect.blurRegion: Pond.Theme.translucent ? panel.blurRegion : null
+    // Wayland blur regions use whole logical pixels. Keep their stair-stepped
+    // corners inside the antialiased outline, independent of the input mask.
+    BackgroundEffect.blurRegion: Pond.Theme.translucent && reveal > Pond.PanelStyle.blurRevealOpacity
+        ? panelBlur : null
+    Region {
+      id: panelBlur
+      readonly property int inset: 1
+      x: panel.x + inset
+      y: panel.y + inset
+      width: panel.width - 2 * inset
+      height: panel.height - 2 * inset
+      radius: panel.radius - inset
+    }
     property real reveal: 0
     Component.onCompleted: reveal = Qt.binding(() => root.shown ? 1 : 0)
     Behavior on reveal { Pond.Motion { duration: Pond.PanelStyle.openDuration } }
