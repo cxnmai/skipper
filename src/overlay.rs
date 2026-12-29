@@ -333,6 +333,13 @@ mod linux {
             select_output_index(&summary, target).map(|idx| &self.outputs[idx])
         }
 
+        /// Each output with its position and size in the layout.
+        pub fn layout(&self) -> impl Iterator<Item = (&WlOutput, (i32, i32), (u32, u32))> {
+            self.outputs
+                .iter()
+                .filter_map(|o| Some((&o.output, o.logical_pos?, o.logical_size?)))
+        }
+
         pub fn named(&self, name: &str) -> Result<(&WlOutput, u32)> {
             self.find(&OutputTarget::Name(name.to_owned()))
                 .map(|info| (&info.output, info.global_name))

@@ -3,7 +3,7 @@ use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use tokio::{
-    sync::watch,
+    sync::{mpsc, watch},
     time::{sleep, timeout},
 };
 
@@ -15,6 +15,7 @@ use crate::{
     cursor::Cursor,
     process::{Worker, run},
     renderer::Renderer,
+    session::SessionEvent,
 };
 
 const UNCONFIRMED: &str = "Wayland input release was not confirmed";
@@ -61,6 +62,7 @@ pub struct Linux {
     buttons: BTreeSet<String>,
     held_keys: BTreeSet<u32>,
     pub(super) modifiers: Vec<String>,
+    pub(super) observer: Option<mpsc::UnboundedSender<SessionEvent>>,
 }
 
 impl Linux {
@@ -82,6 +84,7 @@ impl Linux {
             buttons: BTreeSet::new(),
             held_keys: BTreeSet::new(),
             modifiers: Vec::new(),
+            observer: None,
         };
         (linux, Capture::new(Source::Linux(receive)))
     }
@@ -268,13 +271,31 @@ impl Linux {
         *may_hold_input = false;
         Ok(())
     }
+    fn show_pointer(&self, down: bool) {
+        if let Some(observer) = &self.observer {
+            let screen = self.monitor.screen;
+            let _ = observer.send(SessionEvent::Pointer {
+                output: self.monitor.output.clone(),
+                x: f64::from(self.cursor.x) / f64::from(screen.width),
+                y: f64::from(self.cursor.y) / f64::from(screen.height),
+                down,
+            });
+        }
+    }
     fn pointer_target(&self, cmd: &Value) -> Result<Cursor> {
         self.cursor.resolve(cmd, self.monitor.screen, false)
     }
-    async fn move_to(&mut self, cursor: Cursor) -> Result<()> {
+    /// Fields that tell the input helper where in the captured image to point.
+    fn spot(&self, cursor: Cursor) -> Value {
         let screen = self.monitor.screen;
-        self.send(json!({"op":"move", "x":cursor.x, "y":cursor.y, "width":screen.width, "height":screen.height, "transform":self.monitor.transform})).await?;
+        json!({"x":cursor.x, "y":cursor.y, "width":screen.width, "height":screen.height, "transform":self.monitor.transform})
+    }
+    async fn move_to(&mut self, cursor: Cursor) -> Result<()> {
+        let mut input = self.spot(cursor);
+        input["op"] = "move".into();
+        self.send(input).await?;
         self.cursor = cursor;
+        self.show_pointer(!self.buttons.is_empty());
         Ok(())
     }
     async fn button(&mut self, button: &str, down: bool) -> Result<()> {
@@ -286,6 +307,7 @@ impl Linux {
         } else {
             self.buttons.remove(button);
         }
+        self.show_pointer(!self.buttons.is_empty());
         Ok(())
     }
     async fn press(&mut self, key: &str, mods: &[String]) -> Result<()> {
@@ -485,10 +507,22 @@ impl Linux {
                 } else {
                     self.cursor
                 };
-                self.move_to(cursor).await?;
-                for _ in 0..count {
-                    self.button(button, true).await?;
-                    self.button(button, false).await?;
+                if self.buttons.is_empty() {
+                    // Sent as one step, so the user's cursor is back before it is drawn.
+                    let mut input = self.spot(cursor);
+                    input["op"] = "click".into();
+                    input["code"] = keys::button(button)?.into();
+                    input["count"] = count.into();
+                    self.send(input).await?;
+                    self.cursor = cursor;
+                    self.show_pointer(true);
+                    self.show_pointer(false);
+                } else {
+                    self.move_to(cursor).await?;
+                    for _ in 0..count {
+                        self.button(button, true).await?;
+                        self.button(button, false).await?;
+                    }
                 }
                 self.launcher_pending = false;
             }
@@ -514,9 +548,13 @@ impl Linux {
                 }
             }
             "computer.scroll" => {
-                self.move_to(self.cursor).await?;
                 let (dx, dy) = keys::scroll(cmd);
-                self.send(json!({"op":"scroll","dx":-dx,"dy":-dy})).await?;
+                let mut input = self.spot(self.cursor);
+                input["op"] = "scroll".into();
+                input["dx"] = (-dx).into();
+                input["dy"] = (-dy).into();
+                self.send(input).await?;
+                self.show_pointer(!self.buttons.is_empty());
             }
             "computer.hold" | "computer.release" => {
                 let down = kind == "computer.hold";
@@ -663,9 +701,7 @@ mod display_tests {
                     wayland_packets()?,
                     [
                         json!({"op":"modifiers","mods":4}),
-                        json!({"op":"move","x":640,"y":360,"width":1280,"height":720,"transform":"90"}),
-                        json!({"op":"button","code":272,"down":true}),
-                        json!({"op":"button","code":272,"down":false}),
+                        json!({"op":"click","x":640,"y":360,"width":1280,"height":720,"transform":"90","code":272,"count":1}),
                     ]
                 );
                 Ok(())
@@ -699,9 +735,7 @@ mod display_tests {
                     wayland_packets()?,
                     [
                         json!({"op":"move","x":41,"y":67,"width":1280,"height":720,"transform":"Flipped180"}),
-                        json!({"op":"move","x":41,"y":67,"width":1280,"height":720,"transform":"90"}),
-                        json!({"op":"button","code":272,"down":true}),
-                        json!({"op":"button","code":272,"down":false}),
+                        json!({"op":"click","x":41,"y":67,"width":1280,"height":720,"transform":"90","code":272,"count":1}),
                     ]
                 );
                 desktop.reset().await?;

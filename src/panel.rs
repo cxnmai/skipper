@@ -156,6 +156,9 @@ fn session_update(event: SessionEvent) -> Option<Value> {
         ActionsPaused(paused) => json!({"paused":paused}),
         OverlayVisible(visible) => json!({"ink":visible}),
         MicLevel(level) => json!({"level":level}),
+        Pointer { output, x, y, down } => {
+            json!({"pointer":{"output":output,"x":x,"y":y,"down":down}})
+        }
         Cleared => json!({"reply":""}),
         Planner(status) => json!({"status":status.text}),
         Log(message) if message.starts_with("Command failed:") || message.contains("failed:") => {

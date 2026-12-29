@@ -69,6 +69,11 @@ ShellRoot {
     send("mic", {enabled: !mic})
   }
   function receive(update) {
+    if (update.pointer) {
+      output = update.pointer.output ?? output
+      pointer.point(update.pointer)
+      return
+    }
     if (update.activate) {
       const toggle = shown && editing && output === update.activate
       output = update.activate
@@ -162,6 +167,12 @@ ShellRoot {
       horizontalAlignment: Text.AlignHCenter
       color: action.primary ? Pond.PanelStyle.accentText : Pond.Theme.colors.text
     }
+  }
+
+  Pointer {
+    id: pointer
+    screen: window.screen
+    visible: root.active && root.ink
   }
 
   PanelWindow {

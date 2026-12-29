@@ -5,7 +5,7 @@ mod linux;
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use std::time::Duration;
-use tokio::time::sleep;
+use tokio::{sync::mpsc, time::sleep};
 
 use crate::{
     actions::Actions,
@@ -15,6 +15,7 @@ use crate::{
     protocol::Screen,
     renderer::{Renderer, StatusKind},
     sandbox,
+    session::SessionEvent,
 };
 pub use capture::{Capture, OutputTransform};
 use capture::{Monitor, Source, current_compositor};
@@ -83,6 +84,13 @@ impl Backend {
             linux.check_input()?;
         }
         Ok(())
+    }
+
+    /// Report where Skydive points and presses.
+    pub(crate) fn watch_pointer(&mut self, observer: mpsc::UnboundedSender<SessionEvent>) {
+        if let Input::Linux(linux) = &mut self.input {
+            linux.observer = Some(observer);
+        }
     }
 
     pub(crate) async fn restore_display(&mut self) -> Result<()> {

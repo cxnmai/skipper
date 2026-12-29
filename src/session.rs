@@ -340,6 +340,13 @@ pub enum SessionEvent {
     Debug(String),
     ActionsPaused(bool),
     Working(bool),
+    /// Where Skydive points, as fractions of the display it controls.
+    Pointer {
+        output: Option<String>,
+        x: f64,
+        y: f64,
+        down: bool,
+    },
     /// A finished command, for the agent that sent the request.
     Action(Value),
     OverlayVisible(bool),

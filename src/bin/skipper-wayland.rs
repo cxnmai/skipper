@@ -16,33 +16,50 @@ mod wayland {
         io::{self, BufRead, Seek, Write},
         os::fd::AsFd,
         process::ExitCode,
-        time::Instant,
+        sync::mpsc::{self, RecvTimeoutError},
+        thread,
+        time::{Duration, Instant},
     };
 
-    use anyhow::{Result, ensure};
+    use anyhow::{Context, Result, ensure};
     use clap::Parser;
     use serde::Deserialize;
     use skipper::{WaylandOutputs, backend::OutputTransform};
     use wayland_client::{
         Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_dispatch, delegate_noop,
-        globals::{GlobalListContents, registry_queue_init},
+        globals::{GlobalList, GlobalListContents, registry_queue_init},
         protocol::{
+            wl_buffer::WlBuffer,
+            wl_compositor::WlCompositor,
             wl_output::WlOutput,
-            wl_pointer::{Axis, AxisSource, ButtonState},
+            wl_pointer::{self, Axis, AxisSource, ButtonState, WlPointer},
+            wl_region::WlRegion,
             wl_registry,
             wl_seat::WlSeat,
+            wl_shm::{self, WlShm},
+            wl_shm_pool::WlShmPool,
+            wl_surface::WlSurface,
         },
     };
-    use wayland_protocols::xdg::xdg_output::zv1::client::{
-        zxdg_output_manager_v1::ZxdgOutputManagerV1, zxdg_output_v1::ZxdgOutputV1,
+    use wayland_protocols::{
+        wp::viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter},
+        xdg::xdg_output::zv1::client::{
+            zxdg_output_manager_v1::ZxdgOutputManagerV1, zxdg_output_v1::ZxdgOutputV1,
+        },
     };
     use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
         zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1,
         zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1,
     };
-    use wayland_protocols_wlr::virtual_pointer::v1::client::{
-        zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1,
-        zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1,
+    use wayland_protocols_wlr::{
+        layer_shell::v1::client::{
+            zwlr_layer_shell_v1::{Layer, ZwlrLayerShellV1},
+            zwlr_layer_surface_v1::{self, Anchor, ZwlrLayerSurfaceV1},
+        },
+        virtual_pointer::v1::client::{
+            zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1,
+            zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1,
+        },
     };
 
     // Keep Ctrl+Alt+Fn as function keys instead of requesting a console switch.
@@ -57,6 +74,8 @@ mod wayland {
     struct State {
         outputs: WaylandOutputs,
         target: PointerTarget,
+        /// The probe the user's cursor is over, and where on it.
+        entered: Option<(WlSurface, f64, f64)>,
     }
     impl AsMut<WaylandOutputs> for State {
         fn as_mut(&mut self) -> &mut WaylandOutputs {
@@ -83,22 +102,215 @@ mod wayland {
     delegate_noop!(State: ignore ZwpVirtualKeyboardV1);
     delegate_noop!(State: ignore ZwlrVirtualPointerManagerV1);
     delegate_noop!(State: ignore ZwlrVirtualPointerV1);
+    delegate_noop!(State: ignore WlCompositor);
+    delegate_noop!(State: ignore WlRegion);
+    delegate_noop!(State: ignore WlSurface);
+    delegate_noop!(State: ignore WlBuffer);
+    delegate_noop!(State: ignore WlShm);
+    delegate_noop!(State: ignore WlShmPool);
+    delegate_noop!(State: ignore WpViewporter);
+    delegate_noop!(State: ignore WpViewport);
+    delegate_noop!(State: ignore ZwlrLayerShellV1);
+    impl Dispatch<ZwlrLayerSurfaceV1, ()> for State {
+        fn event(
+            _: &mut State,
+            layer: &ZwlrLayerSurfaceV1,
+            event: zwlr_layer_surface_v1::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<State>,
+        ) {
+            if let zwlr_layer_surface_v1::Event::Configure { serial, .. } = event {
+                layer.ack_configure(serial);
+            }
+        }
+    }
+    impl Dispatch<WlPointer, ()> for State {
+        fn event(
+            state: &mut State,
+            _: &WlPointer,
+            event: wl_pointer::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<State>,
+        ) {
+            if let wl_pointer::Event::Enter {
+                surface,
+                surface_x,
+                surface_y,
+                ..
+            } = event
+            {
+                state.entered = Some((surface, surface_x, surface_y));
+            }
+        }
+    }
+
+    /// Skydive moves just before it clicks. Only a move that nothing follows for
+    /// this long is a hover, which needs the real cursor.
+    const HOVER_DELAY: Duration = Duration::from_millis(150);
+
+    type Point = (f64, f64);
+
+    /// Puts the user's cursor back after Skydive has used it.
+    ///
+    /// The compositor has one cursor and applies input as it arrives, so a move
+    /// there, a click and a move back sent together finish before the next frame
+    /// is drawn. Nothing reports where the cursor is, but an invisible surface that
+    /// accepts input for a moment is told where it was entered.
+    struct Home {
+        compositor: WlCompositor,
+        probes: Vec<(WlSurface, Point)>,
+        /// Position and size of the output Skydive controls.
+        target: (Point, Point),
+        /// Where the user last left the cursor.
+        position: Option<Point>,
+        /// Where Skydive left it, while it needs to stay there.
+        parked: Option<Point>,
+    }
+
+    impl Home {
+        fn open(
+            globals: &GlobalList,
+            queue: &mut EventQueue<State>,
+            state: &mut State,
+            seat: &WlSeat,
+            output: &WlOutput,
+        ) -> Result<Self> {
+            let q = queue.handle();
+            let compositor: WlCompositor = globals.bind(&q, 4..=6, ())?;
+            let shell: ZwlrLayerShellV1 = globals.bind(&q, 1..=4, ())?;
+            let shm: WlShm = globals.bind(&q, 1..=1, ())?;
+            let viewporter: WpViewporter = globals.bind(&q, 1..=1, ())?;
+            let nothing = compositor.create_region(&q, ());
+            let mut target = None;
+            let mut probes = Vec::new();
+            for (out, (x, y), (w, h)) in state.outputs.layout() {
+                let origin = (f64::from(x), f64::from(y));
+                if out == output {
+                    target = Some((origin, (f64::from(w), f64::from(h))));
+                }
+                let surface = compositor.create_surface(&q, ());
+                let namespace = "skipper-probe".to_owned();
+                let layer =
+                    shell.get_layer_surface(&surface, Some(out), Layer::Overlay, namespace, &q, ());
+                layer.set_anchor(Anchor::all());
+                layer.set_exclusive_zone(-1);
+                surface.set_input_region(Some(&nothing));
+                surface.commit();
+                viewporter
+                    .get_viewport(&surface, &q, ())
+                    .set_destination(w as i32, h as i32);
+                probes.push((surface, origin));
+            }
+            seat.get_pointer(&q, ());
+            queue.roundtrip(state)?;
+            // One transparent pixel, stretched over each output.
+            let pixel = tempfile::tempfile()?;
+            pixel.set_len(4)?;
+            let pool = shm.create_pool(pixel.as_fd(), 4, &q, ());
+            let blank = pool.create_buffer(0, 1, 1, 4, wl_shm::Format::Argb8888, &q, ());
+            pool.destroy();
+            for (surface, _) in &probes {
+                surface.attach(Some(&blank), 0, 0);
+                surface.commit();
+            }
+            nothing.destroy();
+            queue.roundtrip(state)?;
+            Ok(Self {
+                compositor,
+                probes,
+                target: target.context("Missing output layout")?,
+                position: None,
+                parked: None,
+            })
+        }
+
+        /// Note where the user has the cursor. An open menu, an animation or a
+        /// hidden cursor can keep the probe from being entered. The last known
+        /// place is the best guess then.
+        fn locate(&mut self, queue: &mut EventQueue<State>, state: &mut State) -> Result<()> {
+            let q = queue.handle();
+            state.entered = None;
+            let everything = self.compositor.create_region(&q, ());
+            everything.add(0, 0, i32::MAX, i32::MAX);
+            for (surface, _) in &self.probes {
+                surface.set_input_region(Some(&everything));
+                surface.commit();
+            }
+            everything.destroy();
+            for _ in 0..3 {
+                queue.roundtrip(state)?;
+                if state.entered.is_some() {
+                    break;
+                }
+            }
+            // Sent with the input that follows, so that lands on the app below.
+            let nothing = self.compositor.create_region(&q, ());
+            for (surface, _) in &self.probes {
+                surface.set_input_region(Some(&nothing));
+                surface.commit();
+            }
+            nothing.destroy();
+            if let Some((entered, x, y)) = &state.entered
+                && let Some((_, origin)) = self.probes.iter().find(|(s, _)| s == entered)
+            {
+                let here = (origin.0 + x, origin.1 + y);
+                // Unless the user moved it, it is still where Skydive put it.
+                if self
+                    .parked
+                    .is_none_or(|p| (p.0 - here.0).abs() + (p.1 - here.1).abs() > 1.0)
+                {
+                    self.position = Some(here);
+                }
+            }
+            Ok(())
+        }
+
+        fn park(&mut self, x: u32, y: u32, width: u32, height: u32) {
+            let ((left, top), (w, h)) = self.target;
+            self.parked = Some((
+                left + f64::from(x) * w / f64::from(width),
+                top + f64::from(y) * h / f64::from(height),
+            ));
+        }
+
+        fn restore(&mut self, pointer: &ZwlrVirtualPointerV1, time: u32) {
+            if let (Some(from), Some(to)) = (self.parked.take(), self.position) {
+                pointer.motion(time, to.0 - from.0, to.1 - from.1);
+                pointer.frame();
+            }
+        }
+    }
+
+    /// A place in the captured image.
+    #[derive(Deserialize)]
+    struct Spot {
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        transform: OutputTransform,
+    }
 
     #[derive(Deserialize)]
     #[serde(tag = "op", rename_all = "snake_case")]
     enum Input {
-        Move {
-            x: u32,
-            y: u32,
-            width: u32,
-            height: u32,
-            transform: OutputTransform,
+        /// Point somewhere and stay, for hovering and dragging.
+        Move(Spot),
+        Click {
+            #[serde(flatten)]
+            at: Spot,
+            code: u32,
+            count: u32,
         },
         Button {
             code: u32,
             down: bool,
         },
         Scroll {
+            #[serde(flatten)]
+            at: Spot,
             dx: i32,
             dy: i32,
         },
@@ -223,6 +435,13 @@ mod wayland {
         } else {
             pointer_manager.create_virtual_pointer(Some(&seat), &q, ())
         };
+        // Without it Skydive still works, but the cursor stays where it clicks.
+        let home = match output.cloned() {
+            Some(output) => Home::open(&globals, &mut queue, &mut state, &seat, &output)
+                .inspect_err(|e| eprintln!("[INPUT] Cannot return the cursor: {e:#}"))
+                .ok(),
+            None => None,
+        };
         let keyboard = key_manager.create_virtual_keyboard(&seat, &q, ());
         keyboard.keymap(1, map.as_fd(), source.len() as u32);
         Devices {
@@ -230,12 +449,14 @@ mod wayland {
             keyboard,
             queue,
             state,
+            home,
+            hover: None,
             epoch: Instant::now(),
             held_buttons: BTreeSet::new(),
             held_keys: BTreeSet::new(),
             held_modifiers: 0,
         }
-        .serve(io::stdin().lock(), io::stdout().lock())
+        .serve(io::BufReader::new(io::stdin()), io::stdout().lock())
     }
 
     struct Devices {
@@ -243,6 +464,9 @@ mod wayland {
         keyboard: ZwpVirtualKeyboardV1,
         queue: EventQueue<State>,
         state: State,
+        home: Option<Home>,
+        /// A move the cursor has yet to make, and when it is due.
+        hover: Option<(Spot, Instant)>,
         epoch: Instant,
         held_buttons: BTreeSet<u32>,
         held_keys: BTreeSet<u32>,
@@ -250,7 +474,11 @@ mod wayland {
     }
 
     impl Devices {
-        fn serve(mut self, input: impl BufRead, output: impl Write) -> Result<ExitCode> {
+        fn serve(
+            mut self,
+            input: impl BufRead + Send + 'static,
+            output: impl Write,
+        ) -> Result<ExitCode> {
             let result = self.commands(input, output);
             let cleanup = self.release_all();
             self.keyboard.destroy();
@@ -273,6 +501,9 @@ mod wayland {
                 }
                 self.pointer.frame();
             }
+            if let Some(home) = &mut self.home {
+                home.restore(&self.pointer, time);
+            }
             for &code in &self.held_keys {
                 self.keyboard.key(time, code, 0);
             }
@@ -284,17 +515,47 @@ mod wayland {
             Ok(())
         }
 
-        fn commands(&mut self, input: impl BufRead, mut output: impl Write) -> Result<()> {
+        fn commands(
+            &mut self,
+            input: impl BufRead + Send + 'static,
+            mut output: impl Write,
+        ) -> Result<()> {
             self.queue.roundtrip(&mut self.state)?;
             self.state.target.check()?;
             writeln!(output, "ready")?;
             output.flush()?;
-            for line in input.lines() {
-                let input = serde_json::from_str(&line?)?;
+            let (send, lines) = mpsc::channel();
+            thread::spawn(move || {
+                for line in input.lines() {
+                    if send.send(line).is_err() {
+                        break;
+                    }
+                }
+            });
+            loop {
+                let line = match &self.hover {
+                    Some((_, due)) => {
+                        lines.recv_timeout(due.saturating_duration_since(Instant::now()))
+                    }
+                    None => lines.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                };
+                let line = match line {
+                    Ok(line) => line?,
+                    Err(RecvTimeoutError::Disconnected) => return Ok(()),
+                    Err(RecvTimeoutError::Timeout) => {
+                        self.queue.roundtrip(&mut self.state)?;
+                        self.state.target.check()?;
+                        self.hover_now()?;
+                        self.queue.roundtrip(&mut self.state)?;
+                        continue;
+                    }
+                };
+                let input = serde_json::from_str(&line)?;
                 let targeted = self.state.target != PointerTarget::Desktop
                     && matches!(
                         input,
-                        Input::Move { .. }
+                        Input::Move(_)
+                            | Input::Click { .. }
                             | Input::Button { down: true, .. }
                             | Input::Scroll { .. }
                     );
@@ -311,71 +572,117 @@ mod wayland {
                 writeln!(output, "ok")?;
                 output.flush()?;
             }
+        }
+
+        fn hover_now(&mut self) -> Result<()> {
+            match self.hover.take() {
+                Some((at, _)) => self.move_to(at, self.epoch.elapsed().as_millis() as u32),
+                None => Ok(()),
+            }
+        }
+
+        /// Move Skydive's cursor, first noting where the user has it.
+        fn move_to(&mut self, at: Spot, time: u32) -> Result<()> {
+            let Spot {
+                x,
+                y,
+                width,
+                height,
+                transform,
+            } = at;
+            ensure!(x < width && y < height, "position outside output");
+            if let Some(home) = &mut self.home {
+                // A pressed button keeps the cursor on one surface.
+                if self.held_buttons.is_empty() {
+                    home.locate(&mut self.queue, &mut self.state)?;
+                }
+                home.park(x, y, width, height);
+            }
+            let (x, y, width, height) = if matches!(self.state.target, PointerTarget::Bound(_)) {
+                inverse_transform(transform, x, y, width, height)
+            } else {
+                (x, y, width, height)
+            };
+            self.pointer.motion_absolute(time, x, y, width, height);
+            self.pointer.frame();
+            Ok(())
+        }
+
+        /// Give the cursor back unless a pressed button still needs it.
+        fn go_home(&mut self, time: u32) {
+            if self.held_buttons.is_empty()
+                && let Some(home) = &mut self.home
+            {
+                home.restore(&self.pointer, time);
+            }
+        }
+
+        fn button(&mut self, code: u32, down: bool, time: u32) -> Result<()> {
+            ensure!((272..=274).contains(&code), "unsupported pointer button");
+            if self.held_buttons.contains(&code) == down {
+                return Ok(());
+            }
+            let state = if down {
+                ButtonState::Pressed
+            } else {
+                ButtonState::Released
+            };
+            self.pointer.button(time, code, state);
+            self.pointer.frame();
+            if down {
+                self.held_buttons.insert(code);
+            } else {
+                self.held_buttons.remove(&code);
+            }
             Ok(())
         }
 
         fn apply(&mut self, input: Input) -> Result<()> {
             let time = self.epoch.elapsed().as_millis() as u32;
-            let pointer = &self.pointer;
-            let keyboard = &self.keyboard;
             match input {
-                Input::Move {
-                    x,
-                    y,
-                    width,
-                    height,
-                    transform,
-                } => {
-                    ensure!(x < width && y < height, "position outside output");
-                    let (x, y, width, height) =
-                        if matches!(self.state.target, PointerTarget::Bound(_)) {
-                            inverse_transform(transform, x, y, width, height)
-                        } else {
-                            (x, y, width, height)
-                        };
-                    pointer.motion_absolute(time, x, y, width, height);
-                    pointer.frame();
+                Input::Move(at) if self.home.is_some() && self.held_buttons.is_empty() => {
+                    self.hover = Some((at, Instant::now() + HOVER_DELAY));
+                }
+                Input::Move(at) => self.move_to(at, time)?,
+                Input::Click { at, code, count } => {
+                    self.hover = None;
+                    self.move_to(at, time)?;
+                    for _ in 0..count {
+                        self.button(code, true, time)?;
+                        self.button(code, false, time)?;
+                    }
+                    self.go_home(time);
                 }
                 Input::Button { code, down } => {
-                    ensure!((272..=274).contains(&code), "unsupported pointer button");
-                    if self.held_buttons.contains(&code) == down {
-                        return Ok(());
-                    }
-                    pointer.button(
-                        time,
-                        code,
-                        if down {
-                            ButtonState::Pressed
-                        } else {
-                            ButtonState::Released
-                        },
-                    );
-                    pointer.frame();
-                    if down {
-                        self.held_buttons.insert(code);
-                    } else {
-                        self.held_buttons.remove(&code);
+                    self.hover_now()?;
+                    self.button(code, down, time)?;
+                    if !down {
+                        self.go_home(time);
                     }
                 }
-                Input::Scroll { dx, dy } => {
+                Input::Scroll { at, dx, dy } => {
                     if dx == 0 && dy == 0 {
                         return Ok(());
                     }
+                    self.hover = None;
+                    self.move_to(at, time)?;
                     for (axis, steps) in [(Axis::VerticalScroll, dy), (Axis::HorizontalScroll, dx)]
                     {
                         if steps != 0 {
-                            pointer.axis_discrete(time, axis, f64::from(steps) * 15.0, steps);
+                            let distance = f64::from(steps) * 15.0;
+                            self.pointer.axis_discrete(time, axis, distance, steps);
                         }
                     }
                     // Niri only attaches the source to an already started axis frame.
-                    pointer.axis_source(AxisSource::Wheel);
-                    pointer.frame();
+                    self.pointer.axis_source(AxisSource::Wheel);
+                    self.pointer.frame();
+                    self.go_home(time);
                 }
                 Input::Key { code, down } => {
                     if self.held_keys.contains(&code) == down {
                         return Ok(());
                     }
-                    keyboard.key(time, code, u32::from(down));
+                    self.keyboard.key(time, code, u32::from(down));
                     if down {
                         self.held_keys.insert(code);
                     } else {
@@ -385,6 +692,7 @@ mod wayland {
                 Input::Press { code, mods } => {
                     // Re-pressing a held key must leave it down.
                     let held = self.held_keys.contains(&code);
+                    let keyboard = &self.keyboard;
                     keyboard.modifiers(self.held_modifiers | mods, 0, 0, 0);
                     keyboard.key(time, code, u32::from(!held));
                     keyboard.key(time, code, u32::from(held));
@@ -392,7 +700,7 @@ mod wayland {
                 }
                 Input::Modifiers { mods } => {
                     self.held_modifiers = mods;
-                    keyboard.modifiers(mods, 0, 0, 0);
+                    self.keyboard.modifiers(mods, 0, 0, 0);
                 }
             }
             Ok(())
@@ -491,12 +799,14 @@ mod wayland {
                     target: PointerTarget::Bound(7),
                     ..State::default()
                 },
+                home: None,
+                hover: None,
                 epoch: Instant::now(),
                 held_buttons: BTreeSet::new(),
                 held_keys: BTreeSet::new(),
                 held_modifiers: 0,
             };
-            let result = devices.serve(lines.join("\n").as_bytes(), output);
+            let result = devices.serve(io::Cursor::new(lines.join("\n")), output);
             drop(conn);
             Ok((result?, peer.join().unwrap()?))
         }
@@ -533,6 +843,36 @@ mod wayland {
                     ]
                 );
             }
+            Ok(())
+        }
+
+        #[test]
+        fn a_click_is_complete_and_leaves_nothing_held() -> Result<()> {
+            let (result, requests) = exercise(
+                &[
+                    r#"{"op":"click","x":1,"y":2,"width":10,"height":10,"transform":"Normal","code":272,"count":2}"#,
+                ],
+                Fault::None,
+            )?;
+            assert_eq!(result, ExitCode::SUCCESS);
+            assert_eq!(
+                requests,
+                [
+                    "motion_absolute",
+                    "frame",
+                    "button 272 1",
+                    "frame",
+                    "button 272 0",
+                    "frame",
+                    "button 272 1",
+                    "frame",
+                    "button 272 0",
+                    "frame",
+                    "mods 0",
+                    "destroy",
+                    "destroy"
+                ]
+            );
             Ok(())
         }
 
@@ -606,8 +946,8 @@ mod wayland {
         fn wheel_source_follows_nonempty_axes_only() -> Result<()> {
             let (result, requests) = exercise(
                 &[
-                    r#"{"op":"scroll","dx":0,"dy":0}"#,
-                    r#"{"op":"scroll","dx":-1,"dy":2}"#,
+                    r#"{"op":"scroll","x":1,"y":2,"width":10,"height":10,"transform":"Normal","dx":0,"dy":0}"#,
+                    r#"{"op":"scroll","x":1,"y":2,"width":10,"height":10,"transform":"Normal","dx":-1,"dy":2}"#,
                 ],
                 Fault::None,
             )?;
@@ -615,6 +955,8 @@ mod wayland {
             assert_eq!(
                 requests,
                 [
+                    "motion_absolute",
+                    "frame",
                     "axis 0 2",
                     "axis 1 -1",
                     "source 0",

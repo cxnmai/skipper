@@ -306,6 +306,9 @@ pub async fn run_controlled(
     cancel: CancellationToken,
 ) -> Result<()> {
     let _ = observer.send(SessionEvent::State(ConnectionState::Connecting));
+    if opts.bar && opts.overlay() {
+        backend.watch_pointer(observer.clone());
+    }
     let limit = opts.limit();
     let deadline = limit.map(|d| tokio::time::Instant::now() + d);
 

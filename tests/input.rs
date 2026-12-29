@@ -31,13 +31,11 @@ fn niri_anchors_only_pointer_starts_and_scroll_at_the_stream_cursor() -> Result<
             let anchor = json!({"op":"move","x":640,"y":360,"width":1280,"height":720,"transform":"Flipped180"});
             let down = json!({"op":"button","code":272,"down":true});
             let up = json!({"op":"button","code":272,"down":false});
-            let scroll = json!({"op":"scroll","dx":0,"dy":2});
+            let click = json!({"op":"click","x":640,"y":360,"width":1280,"height":720,"transform":"Flipped180","code":272,"count":1});
+            let scroll = json!({"op":"scroll","x":640,"y":360,"width":1280,"height":720,"transform":"Flipped180","dx":0,"dy":2});
             assert_eq!(
                 wayland_packets()?,
-                [
-                    &anchor, &down, &up, &anchor, &down, &up, &anchor, &down, &anchor, &scroll, &up
-                ]
-                .map(Clone::clone)
+                [&click, &anchor, &down, &up, &anchor, &down, &scroll, &up].map(Clone::clone)
             );
             assert_eq!(fs::read_to_string("stopped")?, "eof\n");
             Ok(())
@@ -354,12 +352,9 @@ fn niri_capture_and_input_share_the_enabled_output() -> Result<()> {
             assert_eq!(
                 packets,
                 [
-                    json!({"op":"move","x":41,"y":67,"width":1280,"height":720,"transform":"Flipped180"}),
-                    json!({"op":"button","code":272,"down":true}),
-                    json!({"op":"button","code":272,"down":false}),
+                    json!({"op":"click","x":41,"y":67,"width":1280,"height":720,"transform":"Flipped180","code":272,"count":1}),
                     json!({"op":"modifiers","mods":4}),
-                    json!({"op":"move","x":41,"y":67,"width":1280,"height":720,"transform":"Flipped180"}),
-                    json!({"op":"scroll","dx":0,"dy":2}),
+                    json!({"op":"scroll","x":41,"y":67,"width":1280,"height":720,"transform":"Flipped180","dx":0,"dy":2}),
                     json!({"op":"press","code":38,"mods":4}),
                     json!({"op":"modifiers","mods":0}),
                     json!({"op":"press","code":35,"mods":0}),
@@ -437,8 +432,7 @@ fn wayland_worker_exit_clears_acknowledged_modifiers_on_recovery() -> Result<()>
                 wayland_packets()?,
                 [
                     json!({"op":"modifiers","mods":4}),
-                    json!({"op":"move","x":640,"y":360,"width":1280,"height":720,"transform":"Flipped180"}),
-                    json!({"op":"scroll","dx":0,"dy":2}),
+                    json!({"op":"scroll","x":640,"y":360,"width":1280,"height":720,"transform":"Flipped180","dx":0,"dy":2}),
                 ]
             );
             Ok(())
