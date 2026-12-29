@@ -4,10 +4,10 @@ Skipper is an unofficial [OpenAI Skydive](https://openai.com/index/meet-skydive/
 
 ## Install on Pond
 
-Build with Rust (edition 2024), Cargo, Make, a C/C++ toolchain, pkg-config, Opus and libxkbcommon. Run inside Pond with Quickshell (`qs`), niri, Vicinae, `grim`, `wtype`, and PipeWire’s PulseAudio tools (`pacat`, `pactl`). Pond supplies Onest, Pond Gramercy and IBM Plex Mono. Fonts are not bundled.
+Build with Rust (edition 2024), Cargo, [just](https://just.systems), a C/C++ toolchain, pkg-config, Opus and libxkbcommon. Run inside Pond with Quickshell (`qs`), niri, Vicinae, `grim`, `wtype`, and PipeWire’s PulseAudio tools (`pacat`, `pactl`). Pond supplies Onest, Pond Gramercy and IBM Plex Mono. Fonts are not bundled.
 
 ```sh
-make install PREFIX="$HOME/.local"
+just install
 ```
 
 Keep `~/.local/bin` on the desktop session’s PATH. Open Vicinae with **Mod+Space**, search for **Skipper**, and press Enter. Or run `skipper`. To give Skipper its own shortcut, add a free binding to `~/.config/niri/cfg/keybinds.kdl`, for example:
@@ -18,7 +18,7 @@ binds {
 }
 ```
 
-Launching again toggles the composer. Placement is built into the layer-shell surface; no window rule is needed. For development, run `cargo build --locked --bins` then `./target/debug/skipper`. The two helper executables must stay beside `skipper`. Packagers can stage the application with `make install PREFIX=/usr DESTDIR="$pkgdir"`.
+Launching again toggles the composer. Placement is built into the layer-shell surface; no window rule is needed. For development, `just run` builds and starts a debug copy; arguments pass through, as in `just run --demo`. The two helper executables must stay beside `skipper`. Packagers can stage the application with `just prefix=/usr destdir="$pkgdir" install`.
 
 ## Use
 
