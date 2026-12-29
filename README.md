@@ -1,0 +1,44 @@
+# Skipper
+
+Skipper is an unofficial [OpenAI Skydive](https://openai.com/index/meet-skydive/) client for **Pond OS on niri**. A native Quickshell panel opens at the top center of your focused display. It follows Pond’s theme and fonts, and uses the shell’s animated sprout to show agent activity.
+
+## Install on Pond
+
+Build with Rust (edition 2024), Cargo, Make, a C/C++ toolchain, pkg-config, Opus and libxkbcommon. Run inside Pond with Quickshell (`qs`), niri, Vicinae, `grim`, `wtype`, and PipeWire’s PulseAudio tools (`pacat`, `pactl`). Pond supplies Onest, Pond Gramercy and IBM Plex Mono. Fonts are not bundled.
+
+```sh
+make install PREFIX="$HOME/.local"
+```
+
+Keep `~/.local/bin` on the desktop session’s PATH. Open Vicinae with **Mod+Space**, search for **Skipper**, and press Enter. Or run `skipper`. To give Skipper its own shortcut, add a free binding to `~/.config/niri/cfg/keybinds.kdl`, for example:
+
+```kdl
+binds {
+    Mod+Shift+D repeat=false { spawn "skipper"; }
+}
+```
+
+Launching again toggles the composer. Placement is built into the layer-shell surface; no window rule is needed. For development, run `cargo build --locked --bins` then `./target/debug/skipper`. The two helper executables must stay beside `skipper`. Packagers can stage the application with `make install PREFIX=/usr DESTDIR="$pkgdir"`.
+
+## Use
+
+1. Sign in with ChatGPT or reuse a supported local Codex login. Your account needs Skydive access. This project is independent of OpenAI and cannot grant access.
+2. Type a request and press **Enter**, or click the microphone to start with voice. **Ctrl+D** toggles voice while the composer has focus. Type-only requests start with the microphone off.
+3. Click the compact status text for a follow-up. Use Pause to suspend agent actions, the square to disconnect, or the sprout to check usage, control ink, or quit. Review approval requests before choosing Allow.
+
+**A live session shares your screen and can control your keyboard and pointer.** Stay present. Pause is not a disconnect: use Stop to end sharing. Voice and optional system audio send audio to the service. Optional wake-word mode listens locally even between sessions. Skydive usage and optional Codex planning can consume account allowances. Session traces and task history can contain sensitive information.
+
+Skipper opens apps through `vicinae open` rather than toggling a shortcut. It checks that Vicinae is on the captured niri output before typing. Keep the Pond Vicinae service running.
+
+- `skipper --demo` draws a click-through ink demo without an account or network connection.
+- `skipper --login` signs in; `skipper --doctor` checks the installation and account.
+- `skipper --bar --idle-timeout 120` disconnects after two minutes of inactivity.
+- `skipper --help` lists session, microphone, planner, and account options.
+
+Settings live in `~/.config/skipper/config.toml`; local login state lives in `~/.local/state/skipper/auth.json`. XDG directory overrides are respected. The panel reads Pond’s `pond-interface/theme.json` directly.
+
+## Credits and licensing
+
+Skipper is **heavily based on [Freefall](https://github.com/colonelpanic8/freefall/tree/7b194142f26cf52db99bdcad94b4a567e17843cf)** by Ivan Malison. It reuses the Rust session, authentication, WebRTC, audio, niri capture and input, planning, and ink code. Skipper’s application code is distributed under the [MIT license](LICENSE), retaining Freefall’s notice.
+
+The shared QML, shader, sprout artwork, and Pond control icons are from [pond-interface](https://github.com/bflycomputer/pond-interface/tree/9f011d83e7284680148f7c50186db70240bc2e9f), under its [BSD 3-Clause license](qml/pond/LICENSE). Redistribute both notices. Also see the included notices for [Ripcord](ripcord-LICENSE.txt), [Skydive Android](skydive-android-LICENSE.txt), and [KaTeX fonts](src/ink/KaTeX-fonts-LICENSE.txt).

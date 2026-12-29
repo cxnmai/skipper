@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Skipper
+Comment=Ask Skydive to guide you or work on your Pond desktop
+Exec=skipper
+Icon=skipper
+Terminal=false
+Categories=Utility;Accessibility;
+Keywords=Skydive;ChatGPT;Voice;Assistant;Pond;
+StartupNotify=false
