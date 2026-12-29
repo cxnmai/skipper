@@ -16,13 +16,17 @@ Skipper is an unofficial [OpenAI Skydive](https://openai.com/index/meet-skydive/
 
 ## Install on Pond
 
-Build with Rust (edition 2024), Cargo, [just](https://just.systems), a C/C++ toolchain, pkg-config, Opus and libxkbcommon. Run inside Pond with Quickshell (`qs`), niri, Vicinae, `grim`, `wtype`, and PipeWire’s PulseAudio tools (`pacat`, `pactl`). Pond supplies Onest, Pond Gramercy and IBM Plex Mono. Fonts are not bundled.
-
 ```sh
-just install
+curl -fsSL https://raw.githubusercontent.com/cxnmai/skipper/main/install.sh | sh
 ```
 
-Keep `~/.local/bin` on the desktop session’s PATH. Open Vicinae with **Mod+Space**, search for **Skipper**, and press Enter. Or run `skipper`. To give Skipper its own shortcut, add a free binding to `~/.config/niri/cfg/keybinds.kdl`, for example:
+[The script](install.sh) adds Skipper’s package repository to pacman and installs the `skipper` package from it, asking for your password on the way. The repository lives in this project’s [GitHub releases](https://github.com/cxnmai/skipper/releases). Packages are not signed, so you are trusting GitHub and this project.
+
+**Updates** arrive with the rest of your system, through Pond’s updater, `paru` or `sudo pacman -Syu`. Restart Skipper afterwards.
+
+**To uninstall,** run `sudo pacman -R skipper`, then remove `/etc/pacman.d/skipper.conf` and the line that includes it at the end of `/etc/pacman.conf`.
+
+Open Vicinae with **Mod+Space**, search for **Skipper**, and press Enter. Or run `skipper`. To give Skipper its own shortcut, add a free binding to `~/.config/niri/cfg/keybinds.kdl`, for example:
 
 ```kdl
 binds {
@@ -30,7 +34,20 @@ binds {
 }
 ```
 
-Launching again toggles the composer. Placement is built into the layer-shell surface; no window rule is needed. For development, `just run` builds and starts a debug copy; arguments pass through, as in `just run --demo`. The two helper executables must stay beside `skipper`. Packagers can stage the application with `just prefix=/usr destdir="$pkgdir" install`.
+Launching again toggles the composer. Placement is built into the layer-shell surface; no window rule is needed. Pond supplies Onest, Pond Gramercy and IBM Plex Mono. Fonts are not bundled.
+
+### Build from source
+
+You need Rust (edition 2024), Cargo, [just](https://just.systems), a C/C++ toolchain, pkg-config, Opus and libxkbcommon. NASM is optional and makes video encoding faster. To run, Skipper also needs Quickshell (`qs`), niri, Vicinae, `grim`, `wtype`, and PipeWire’s PulseAudio tools (`pacat`, `pactl`).
+
+```sh
+git clone https://github.com/cxnmai/skipper
+cd skipper
+just build
+target/release/skipper
+```
+
+The binary runs from the checkout; nothing is installed. For development, `just run` builds and starts a debug copy; arguments pass through, as in `just run --demo`. `just package` builds the archive that releases ship.
 
 ## Use
 
