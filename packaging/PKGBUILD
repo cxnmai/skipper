@@ -1,6 +1,6 @@
 # Maintainer: cxnmai <https://github.com/cxnmai>
 pkgname=skipper
-pkgver=0.1.0
+pkgver=0.1.1
 pkgrel=1
 pkgdesc='Unofficial OpenAI Skydive client for Pond OS on niri'
 arch=(x86_64)
