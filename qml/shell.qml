@@ -347,6 +347,12 @@ ShellRoot {
             selectedTextColor: Pond.PanelStyle.accentText
             maximumLength: 12000
             Accessible.name: "Ask Skipper"
+            // Text inputs take Ctrl+D for Delete, so catch it first.
+            Keys.onPressed: event => {
+              if (event.key !== Qt.Key_D || !(event.modifiers & Qt.ControlModifier)) return
+              root.voice()
+              event.accepted = true
+            }
             onAccepted: root.submit()
             onTextEdited: root.error = ""
           }
