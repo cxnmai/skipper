@@ -115,6 +115,9 @@ impl Screen {
             context.push_str("\n\nSession notes:\n");
             context.push_str(notes);
         }
+        if opts.bar {
+            context.push_str(" You run inside an app called Skipper. Its panel, at the top center of the display, belongs to the user. You can't see it, and you can use what is behind it. If a plain gray box covers it instead, clicks, drags and scrolls there fail, so scroll, use the keyboard or go another way. Typing fails while the user is typing in the panel. If it does, look at what was entered and continue from there. Never try to open, close or control Skipper.");
+        }
         let mut computer = json!({
             "platform": platform::profile(opts.mode),
             "command_extensions": ["hangup"],

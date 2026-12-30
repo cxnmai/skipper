@@ -50,6 +50,30 @@ ShellRoot {
     channel.write(JSON.stringify(fields) + "\n")
     channel.flush()
   }
+  // Skydive must not see or use this panel. Tell Skipper where it is, in
+  // fractions of the display, and whether it takes the keyboard or lets
+  // clicks through.
+  property int passing: 0
+  property int passed: 0
+  onPassingChanged: { passed = 0; if (passing) passage.restart(); else passage.stop() }
+  // Long enough for niri to apply the change.
+  Timer { id: passage; interval: 50; onTriggered: root.passed = root.passing }
+  readonly property var shield: {
+    const {width, height} = window.screen
+    const left = (width - popup.width) / 2 + panel.x, shadow = 16
+    const at = (edge, size) => Math.max(0, Math.min(1, edge / size))
+    return {
+      output: window.screen.name,
+      left: window.visible ? at(left - shadow, width) : 0,
+      top: window.visible ? at(panel.y - shadow, height) : 0,
+      right: window.visible ? at(left + panel.width + shadow, width) : 0,
+      bottom: window.visible ? at(panel.y + panel.height + shadow, height) : 0,
+      anchor: [Math.floor((width - window.width) / 2), window.margins.top],
+      keyboard: shown && (typing || keys.Window.active),
+      passing: passed
+    }
+  }
+  onShieldChanged: send("panel", Object.assign({}, shield))
   function expand() {
     shown = true
     editing = true
@@ -72,6 +96,10 @@ ShellRoot {
     if (update.pointer) {
       output = pointer.output = update.pointer.output ?? output
       pointer.point(update.pointer)
+      return
+    }
+    if ("pass" in update) {
+      passing = update.pass
       return
     }
     if (update.activate) {
@@ -129,7 +157,7 @@ ShellRoot {
     id: channel
     path: Quickshell.env("SKIPPER_SOCKET")
     connected: true
-    onConnectionStateChanged: if (!connected) Qt.quit()
+    onConnectionStateChanged: if (connected) root.shieldChanged(); else Qt.quit()
     parser: SplitParser { onRead: data => root.receive(JSON.parse(data)) }
   }
   Timer { id: quiet; interval: 4000; onTriggered: root.working = false }
@@ -176,15 +204,20 @@ ShellRoot {
     ink: root.ink
   }
 
+  // A dot behind the panel, which is a popup of it. With `block-out-from`
+  // niri paints the dot black in captures and leaves out its popups, so
+  // Skydive sees what is behind the panel. Skipper looks for the black dot to
+  // tell whether that rule is set, so the dot must have another color.
   PanelWindow {
     id: window
     screen: Quickshell.screens.find(s => s.name === root.output) ?? Quickshell.screens[0]
     anchors.top: true
-    implicitWidth: Math.min(548, screen.width)
-    implicitHeight: Math.ceil(Pond.Theme.sidebarOuterMargin + panel.height + 60)
-    color: "transparent"
-    visible: reveal > 0
-    WlrLayershell.namespace: "skipper"
+    margins.top: Pond.Theme.sidebarOuterMargin + 25
+    implicitWidth: 2
+    implicitHeight: 2
+    color: "#808080"
+    visible: popup.reveal > 0
+    WlrLayershell.namespace: "skipper-panel"
     WlrLayershell.layer: WlrLayer.Overlay
     WlrLayershell.exclusionMode: ExclusionMode.Ignore
     // niri drops focus on an Exclusive → OnDemand transition. Release it
@@ -192,7 +225,28 @@ ShellRoot {
     WlrLayershell.keyboardFocus: !root.shown ? WlrKeyboardFocus.None
         : root.typing ? WlrKeyboardFocus.Exclusive
         : root.menu || root.confirmation ? WlrKeyboardFocus.OnDemand : WlrKeyboardFocus.None
-    mask: Region { item: panel; radius: panel.radius }
+    // Popups never get the keyboard, so pass on what arrives here.
+    Item {
+      id: keys
+      focus: true
+      Keys.forwardTo: [panel.Window.activeFocusItem ?? editor, panel]
+    }
+  }
+
+  PopupWindow {
+    id: popup
+    anchor.window: window
+    anchor.rect.x: (window.width - width) / 2
+    anchor.rect.y: -window.margins.top
+    anchor.adjustment: PopupAdjustment.None
+    implicitWidth: Math.min(548, window.screen.width)
+    // Room for the tallest panel, so that it never has to be resized.
+    implicitHeight: 440
+    color: "transparent"
+    visible: window.visible
+    mask: root.passing ? closed : open
+    Region { id: open; item: panel; radius: panel.radius }
+    Region { id: closed }
     // Wayland blur regions use whole logical pixels. Keep their stair-stepped
     // corners inside the antialiased outline, independent of the input mask.
     BackgroundEffect.blurRegion: Pond.Theme.translucent && reveal > Pond.PanelStyle.blurRevealOpacity
@@ -219,9 +273,12 @@ ShellRoot {
     Pond.PanelBackground {
       id: panel
       anchors.horizontalCenter: parent.horizontalCenter
-      y: Pond.Theme.sidebarOuterMargin - 54 * (1 - window.reveal)
-      opacity: window.reveal
-      width: Math.min(window.width - 22, root.compact && !detail.visible
+      y: Pond.Theme.sidebarOuterMargin - 54 * (1 - popup.reveal)
+      opacity: popup.reveal
+      // Show focus in here as if this window had the keyboard.
+      readonly property Item content: Window.contentItem
+      onContentChanged: if (content) content.focus = true
+      width: Math.min(popup.width - 22, root.compact && !detail.visible
           ? (root.mic ? 292 : 258) + (root.agent ? 96 : 0) : root.signedIn || root.menu || detail.visible ? 424 : 330)
       height: 52 + (detail.visible ? detail.implicitHeight + 14 : 0)
       radius: height > 56 ? Pond.PanelStyle.radius : 26

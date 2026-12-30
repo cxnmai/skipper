@@ -16,6 +16,7 @@ use crate::{
     process::{Worker, run},
     renderer::Renderer,
     session::SessionEvent,
+    shield::{Refused, Shield},
 };
 
 const UNCONFIRMED: &str = "Wayland input release was not confirmed";
@@ -50,6 +51,12 @@ async fn stop_confirmed(worker: &mut Worker) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn uses_keyboard(kind: &str, cmd: &Value) -> bool {
+    matches!(kind, "computer.text" | "computer.press")
+        || (kind == "computer.hold" && cmd["button"].as_str().is_none())
+        || (kind == "computer.hotkey" && cmd["name"].as_str().is_none())
+}
+
 pub struct Linux {
     monitor: Arc<Monitor>,
     capture: watch::Sender<Option<DisplayTarget>>,
@@ -63,6 +70,7 @@ pub struct Linux {
     held_keys: BTreeSet<u32>,
     pub(super) modifiers: Vec<String>,
     pub(super) observer: Option<mpsc::UnboundedSender<SessionEvent>>,
+    pub(super) shield: Option<Shield>,
 }
 
 impl Linux {
@@ -85,6 +93,7 @@ impl Linux {
             held_keys: BTreeSet::new(),
             modifiers: Vec::new(),
             observer: None,
+            shield: None,
         };
         (linux, Capture::new(Source::Linux(receive)))
     }
@@ -285,6 +294,35 @@ impl Linux {
     fn pointer_target(&self, cmd: &Value) -> Result<Cursor> {
         self.cursor.resolve(cmd, self.monitor.screen, false)
     }
+    /// The shield, if the pointer would be on Skipper's own panel.
+    fn shielded(&self, cursor: Cursor) -> Option<&Shield> {
+        let screen = self.monitor.screen;
+        self.shield.as_ref().filter(|shield| {
+            shield.covers(
+                self.monitor.output.as_deref(),
+                f64::from(cursor.x) / f64::from(screen.width),
+                f64::from(cursor.y) / f64::from(screen.height),
+            )
+        })
+    }
+    /// Make sure that input here can't reach Skipper's own panel.
+    async fn reach(&self, cursor: Cursor) -> Result<()> {
+        match self.shielded(cursor) {
+            Some(shield) => shield.open().await,
+            None => Ok(()),
+        }
+    }
+    fn check_keyboard(&self) -> Result<()> {
+        self.shield.as_ref().map_or(Ok(()), Shield::check_keyboard)
+    }
+    /// The launcher is about to close, having perhaps started something.
+    fn leave_launcher(&mut self) {
+        if std::mem::take(&mut self.launcher_pending)
+            && let Some(shield) = &self.shield
+        {
+            shield.launch();
+        }
+    }
     /// Fields that tell the input helper where in the captured image to point.
     fn spot(&self, cursor: Cursor) -> Value {
         let screen = self.monitor.screen;
@@ -354,6 +392,8 @@ impl Linux {
             inputs.push(TextInput::Key(code, shifted));
         }
         for input in inputs {
+            // The user can open Skipper while this is being typed.
+            self.check_keyboard()?;
             if self.launcher_pending {
                 ensure!(
                     self.launcher_mapped().await?,
@@ -371,7 +411,7 @@ impl Linux {
             }
         }
         if text.contains(['\r', '\n']) {
-            self.launcher_pending = false;
+            self.leave_launcher();
         }
         Ok(())
     }
@@ -482,9 +522,10 @@ impl Linux {
         self.press(key, mods).await
     }
     async fn action(&mut self, kind: &str, cmd: &Value) -> Result<()> {
-        let keyboard = matches!(kind, "computer.text" | "computer.press")
-            || (kind == "computer.hold" && cmd["button"].as_str().is_none())
-            || (kind == "computer.hotkey" && cmd["name"].as_str().is_none());
+        let keyboard = uses_keyboard(kind, cmd);
+        if keyboard {
+            self.check_keyboard()?;
+        }
         if self.launcher_pending && keyboard {
             ensure!(
                 self.launcher_mapped().await?,
@@ -493,7 +534,17 @@ impl Linux {
         }
         let button = cmd["button"].as_str().unwrap_or("left");
         match kind {
-            "computer.move" => self.move_to(self.pointer_target(cmd)?).await?,
+            "computer.move" => {
+                let cursor = self.pointer_target(cmd)?;
+                // A drag that is already under way may cross the panel, and
+                // resting on one that Skydive can't see does nothing.
+                if self.buttons.is_empty()
+                    && let Some(shield) = self.shielded(cursor)
+                {
+                    ensure!(shield.invisible() == Some(true), Refused::Pointer);
+                }
+                self.move_to(cursor).await?;
+            }
             "computer.click" => {
                 let count = cmd
                     .get("count")
@@ -507,6 +558,7 @@ impl Linux {
                 } else {
                     self.cursor
                 };
+                self.reach(cursor).await?;
                 if self.buttons.is_empty() {
                     // Sent as one step, so the user's cursor is back before it is drawn.
                     let mut input = self.spot(cursor);
@@ -524,7 +576,7 @@ impl Linux {
                         self.button(button, false).await?;
                     }
                 }
-                self.launcher_pending = false;
+                self.leave_launcher();
             }
             "computer.drag" => {
                 keys::button(button)?;
@@ -532,6 +584,8 @@ impl Linux {
                 let target = cmd.get("to").unwrap_or(cmd);
                 let held = target.get("x").is_none() && target.get("y").is_none();
                 let end = start.resolve(target, self.monitor.screen, false)?;
+                self.reach(start).await?;
+                self.reach(end).await?;
                 self.move_to(start).await?;
                 self.button(button, true).await?;
                 if !held {
@@ -548,6 +602,7 @@ impl Linux {
                 }
             }
             "computer.scroll" => {
+                self.reach(self.cursor).await?;
                 let (dx, dy) = keys::scroll(cmd);
                 let mut input = self.spot(self.cursor);
                 input["op"] = "scroll".into();
@@ -561,6 +616,7 @@ impl Linux {
                 let field = |name: &str| cmd[name].as_str().filter(|s| !s.is_empty());
                 if let Some(button) = field("button") {
                     if down {
+                        self.reach(self.cursor).await?;
                         self.move_to(self.cursor).await?;
                     }
                     self.button(&button.to_ascii_lowercase(), down).await?;
@@ -581,11 +637,10 @@ impl Linux {
                     .or_else(|| cmd["key"].as_str())
                     .context("Missing key")?;
                 self.press(key, &self.modifiers.clone()).await?;
-                if matches!(
-                    key.to_ascii_lowercase().as_str(),
-                    "enter" | "return" | "escape" | "esc"
-                ) {
+                if matches!(key.to_ascii_lowercase().as_str(), "escape" | "esc") {
                     self.launcher_pending = false;
+                } else if matches!(key.to_ascii_lowercase().as_str(), "enter" | "return") {
+                    self.leave_launcher();
                 }
             }
             "computer.hotkey" => self.hotkey(cmd).await?,
@@ -620,10 +675,17 @@ impl Linux {
             self.stop_devices().await?;
         }
         let result = self.action(kind, cmd).await;
-        if result.is_err() {
-            self.release_held().await?;
+        let released = if result.is_err() {
+            self.release_held().await
+        } else {
+            Ok(())
+        };
+        if self.buttons.is_empty()
+            && let Some(shield) = &self.shield
+        {
+            shield.close();
         }
-        result
+        released.and(result)
     }
     pub async fn reset(&mut self) -> Result<()> {
         self.launcher_pending = false;
@@ -632,6 +694,9 @@ impl Linux {
         }
         let held = self.release_held().await;
         let stopped = self.stop_devices().await;
+        if let Some(shield) = &self.shield {
+            shield.close();
+        }
         stopped.and(held)
     }
 }
@@ -705,6 +770,75 @@ mod display_tests {
                     ]
                 );
                 Ok(())
+            },
+        )
+    }
+
+    #[test]
+    fn skydive_cannot_see_or_use_the_panel() -> Result<()> {
+        isolated_on(
+            "backend::linux::display_tests::skydive_cannot_see_or_use_the_panel",
+            "NIRI_SOCKET",
+            async {
+                wayland_worker()?;
+                let mut desktop = Backend::open(&niri_action_options()?).await?;
+                let shield = Shield::default();
+                desktop.shield(shield.clone());
+                let panel = |output: &str, keyboard: bool| {
+                    serde_json::from_value(json!({
+                        "output":output, "left":0.25, "top":0.0, "right":0.75, "bottom":0.1,
+                        "anchor":[1279, 34], "keyboard":keyboard, "passing":0
+                    }))
+                };
+                image::RgbImage::from_pixel(1280, 720, image::Rgb([220, 20, 20]))
+                    .save("screen.ppm")?;
+                shield.update(panel("DP-2", false)?);
+                let frame = image::load_from_memory(&desktop.capture.jpeg().await?)?.into_rgb8();
+                let red = |x, y| {
+                    let [r, g, _] = frame.get_pixel(x, y).0;
+                    r > 200 && g < 60
+                };
+                assert!(!red(330, 5) && !red(640, 36) && !red(950, 65));
+                assert!(red(300, 36) && red(980, 36) && red(640, 90));
+
+                let refused = [
+                    json!({"type":"computer.move","x":640,"y":36}),
+                    json!({"type":"computer.click","x":640,"y":36}),
+                    json!({"type":"computer.drag","from":{"x":640,"y":36},"to":{"x":640,"y":400}}),
+                    json!({"type":"computer.drag","from":{"x":640,"y":400},"to":{"x":640,"y":36}}),
+                ];
+                for command in &refused {
+                    let error = desktop.execute(command).await.unwrap_err();
+                    assert!(error.is::<Refused>(), "{command}: {error:#}");
+                }
+                desktop
+                    .execute(&json!({"type":"computer.click","x":640,"y":100}))
+                    .await?;
+                desktop
+                    .execute(&json!({"type":"computer.press","key":"a"}))
+                    .await?;
+
+                // The user opens the panel to type a follow-up.
+                shield.update(panel("DP-2", true)?);
+                for command in [
+                    json!({"type":"computer.text","text":"hello"}),
+                    json!({"type":"computer.press","key":"enter"}),
+                    json!({"type":"computer.hold","key":"ctrl"}),
+                    json!({"type":"computer.hotkey","keys":["ctrl","d"]}),
+                ] {
+                    let error = desktop.execute(&command).await.unwrap_err();
+                    assert!(error.is::<Refused>(), "{command}: {error:#}");
+                }
+
+                // A panel on another display covers nothing here.
+                shield.update(panel("DP-3", false)?);
+                desktop.execute(&refused[1]).await?;
+                let click = |y: u32| json!({"op":"click","x":640,"y":y,"width":1280,"height":720,"transform":"Flipped180","code":272,"count":1});
+                let packets = wayland_packets()?;
+                assert_eq!(packets.len(), 3, "{packets:?}");
+                assert_eq!((&packets[0], &packets[2]), (&click(100), &click(36)));
+                assert_eq!(packets[1]["op"], "press");
+                desktop.reset().await
             },
         )
     }

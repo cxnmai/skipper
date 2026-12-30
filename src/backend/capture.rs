@@ -20,6 +20,7 @@ use crate::{
     process::{command, output, run},
     protocol::Screen,
     renderer::Renderer,
+    shield::{Area, Shield},
 };
 
 pub type Dimensions = Arc<RwLock<(u32, u32)>>;
@@ -495,6 +496,7 @@ impl BannerWatch {
 pub struct Capture {
     source: Source,
     banner: watch::Sender<BannerState>,
+    pub(super) shield: Option<Shield>,
 }
 
 impl Capture {
@@ -502,6 +504,7 @@ impl Capture {
         Self {
             source,
             banner: watch::Sender::new((0, None)),
+            shield: None,
         }
     }
 
@@ -604,7 +607,7 @@ impl Capture {
         };
         let banner = self.banner.borrow().1.clone();
         self.source
-            .frame(&target, banner, None, encoding)
+            .frame(&target, banner, None, self.shield.as_ref(), encoding)
             .await?
             .context("Empty frame")
     }
@@ -624,6 +627,7 @@ impl Capture {
                     banner: &self.banner,
                     expected,
                 }),
+                self.shield.as_ref(),
                 encoding,
             )
             .await
@@ -636,6 +640,7 @@ impl Source {
         target: &CaptureTarget,
         banner: Option<ActionBanner>,
         stale: Option<StaleCheck<'_>>,
+        shield: Option<&Shield>,
         encoding: FrameEncoding,
     ) -> Result<Option<VideoFrame>> {
         let is_stale = || stale.is_some_and(StaleCheck::is_stale);
@@ -681,7 +686,7 @@ impl Source {
                     bail!("Missing Linux display target");
                 };
                 let monitor = &target.monitor;
-                capture_grim(monitor, banner, stale, encoding).await
+                capture_grim(monitor, banner, stale, shield, encoding).await
             }
         }
     }
@@ -689,29 +694,72 @@ impl Source {
 /// A JPEG of the focused output, at the size Skydive sees.
 pub(crate) async fn screenshot() -> Result<bytes::Bytes> {
     let monitor = Monitor::detect(current_compositor()).await?;
-    capture_grim(&monitor, None, None, FrameEncoding::Jpeg)
+    capture_grim(&monitor, None, None, None, FrameEncoding::Jpeg)
         .await?
         .context("Empty frame")?
         .into_jpeg_bytes()
 }
 
-fn grim_command() -> tokio::process::Command {
+fn grim_command(format: ImageFormat) -> tokio::process::Command {
     let mut cmd = command("grim");
-    cmd.args(["-c", "-t", "jpeg", "-q", "75"]);
+    match format {
+        ImageFormat::Pnm => cmd.args(["-c", "-t", "ppm"]),
+        _ => cmd.args(["-c", "-t", "jpeg", "-q", "75"]),
+    };
     cmd
+}
+
+/// Whether niri leaves Skipper's panel out of captures. It then paints the dot
+/// that the panel hangs from black.
+async fn panel_invisible(monitor: &Monitor, shield: &Shield) -> bool {
+    if let Some(invisible) = shield.invisible() {
+        return invisible;
+    }
+    let (Some([x, y]), Some((left, top, ..))) = (
+        shield.anchor(monitor.output.as_deref()),
+        monitor.logical_rect,
+    ) else {
+        return false;
+    };
+    let region = format!("{},{} 2x2", left + x, top + y);
+    let mut grim = command("grim");
+    grim.args(["-t", "ppm", "-g", &region, "-"]);
+    let Ok(dot) = output(&mut grim, GRIM_TIMEOUT).await else {
+        return false;
+    };
+    let Ok(dot) = image::load_from_memory_with_format(&dot, ImageFormat::Pnm) else {
+        return false;
+    };
+    let invisible = dot.into_rgb8().pixels().any(|pixel| pixel.0 == [0; 3]);
+    println!("[SHIELD] Panel left out of captures: {invisible}");
+    shield.set_invisible(invisible);
+    invisible
 }
 
 async fn capture_grim(
     monitor: &Monitor,
     banner: Option<ActionBanner>,
     stale: Option<StaleCheck<'_>>,
+    shield: Option<&Shield>,
     encoding: FrameEncoding,
 ) -> Result<Option<VideoFrame>> {
     ensure!(
         env_non_empty("WAYLAND_DISPLAY"),
         "Wayland display required for Linux capture"
     );
-    let mut cmd = grim_command();
+    let shield = match shield {
+        Some(shield) if !panel_invisible(monitor, shield).await => Some(shield),
+        _ => None,
+    };
+    let covered = || shield.and_then(|shield| shield.area(monitor.output.as_deref()));
+    let before = covered();
+    // Painting over the panel needs pixels, so don't compress them first.
+    let format = if before.is_some() {
+        ImageFormat::Pnm
+    } else {
+        ImageFormat::Jpeg
+    };
+    let mut cmd = grim_command(format);
     let scale = || monitor.screen.height as f64 / monitor.dimensions.read().unwrap().1 as f64;
     if let Some(output) = &monitor.output {
         cmd.arg("-o").arg(output).arg("-s").arg(scale().to_string());
@@ -720,14 +768,20 @@ async fn capture_grim(
     if stale.is_some_and(StaleCheck::is_stale) {
         return Ok(None);
     }
+    // The panel may have moved while the picture was taken.
+    let cover = match (before, covered()) {
+        (Some(before), Some(after)) => Some(before.union(after)),
+        (before, after) => before.or(after),
+    };
     let screen = monitor.screen;
     let dimensions = None;
     let frame = tokio::task::spawn_blocking(move || {
         convert_frame(
             bytes,
-            ImageFormat::Jpeg,
+            format,
             screen,
             dimensions,
+            cover,
             banner.as_ref(),
             encoding,
         )
@@ -744,9 +798,13 @@ fn encode_rgb_jpeg(rgb: &RgbImage, quality: u8) -> Result<Vec<u8>> {
 
 pub(super) fn finish_rgb_frame(
     mut rgb: RgbImage,
+    cover: Option<Area>,
     banner: Option<&ActionBanner>,
     encoding: FrameEncoding,
 ) -> Result<VideoFrame> {
+    if let Some(cover) = cover {
+        cover.paint(&mut rgb);
+    }
     if let Some(banner) = banner {
         banner.blend_rgb(&mut rgb);
     }
@@ -786,18 +844,20 @@ pub(crate) fn convert_frame(
     format: ImageFormat,
     screen: Screen,
     dimensions: Option<Dimensions>,
+    cover: Option<Area>,
     banner: Option<&ActionBanner>,
     encoding: FrameEncoding,
 ) -> Result<VideoFrame> {
     let source = capture_dimensions(&data, format)?;
     let frame = if banner.is_none()
+        && cover.is_none()
         && format == ImageFormat::Jpeg
         && source == (screen.width, screen.height)
         && data.ends_with(&[0xff, 0xd9])
     {
         VideoFrame::jpeg(data)
     } else {
-        finish_rgb_frame(decode_rgb(&data, format, screen)?, banner, encoding)?
+        finish_rgb_frame(decode_rgb(&data, format, screen)?, cover, banner, encoding)?
     };
     if let Some(size) = dimensions {
         *size.write().unwrap() = source;
@@ -818,6 +878,7 @@ fn convert(
         format,
         screen,
         dimensions,
+        None,
         banner,
         FrameEncoding::Jpeg,
     )?
@@ -900,7 +961,7 @@ mod tests {
         assert!(banner.text().ends_with('…'));
         let image = RgbImage::from_pixel(1280, 720, image::Rgb([20, 24, 32]));
         let jpeg =
-            finish_rgb_frame(image, Some(&banner), FrameEncoding::Jpeg)?.into_jpeg_bytes()?;
+            finish_rgb_frame(image, None, Some(&banner), FrameEncoding::Jpeg)?.into_jpeg_bytes()?;
         assert!(jpeg.starts_with(&[0xff, 0xd8]));
         Ok(())
     }
@@ -914,7 +975,7 @@ mod tests {
 
         let mut last = Vec::new();
         for _ in 0..3 {
-            last = finish_rgb_frame(plain_rgb.clone(), Some(&banner), FrameEncoding::Jpeg)?
+            last = finish_rgb_frame(plain_rgb.clone(), None, Some(&banner), FrameEncoding::Jpeg)?
                 .into_jpeg_bytes()?
                 .to_vec();
         }

@@ -35,6 +35,16 @@ REPO
   if [ ! -t 0 ] && (: </dev/tty) 2>/dev/null; then exec </dev/tty; fi
   $sudo pacman -S --needed "$@" skipper
 
+  if ! grep -rqs skipper-panel "$HOME/.config/niri"; then
+    cat <<'RULE'
+
+To let Skydive use what is behind Skipper's bar, add this to your niri config:
+  layer-rule {
+      match namespace="^skipper-panel$"
+      block-out-from "screen-capture"
+  }
+RULE
+  fi
   if [ -e "$HOME/.local/bin/skipper" ]; then
     echo
     echo "An older copy in ~/.local hides this one. Remove it with:"

@@ -26,6 +26,7 @@ use crate::{
     protocol::{self, Screen, Trace},
     readback::Readback,
     renderer::{Renderer, StatusKind},
+    shield::Refused,
 };
 
 mod planner;
@@ -1334,6 +1335,7 @@ impl Session<'_> {
                     let mut stop = false;
                     let mut batch_denied = false;
                     let mut batch_failed = false;
+                    let mut batch_refused = false;
                     let updates = event["updates"]
                         .as_array()
                         .context("Missing command updates")?;
@@ -1443,6 +1445,8 @@ impl Session<'_> {
                             Err(anyhow!("Waiting for an accepted planner directive"))
                         } else if batch_denied && !always_allowed {
                             Err(anyhow!("Skipped after unapproved confirmation"))
+                        } else if batch_refused && !drawing && !always_allowed {
+                            Err(Refused::Skipped.into())
                         } else if batch_failed && !drawing && !always_allowed {
                             Err(anyhow!("Skipped after failed command in batch"))
                         } else if kind == "computer.confirm" {
@@ -1473,11 +1477,23 @@ impl Session<'_> {
                             if planner_reply {
                                 Ok(false)
                             } else {
-                                let result = backend.execute_command(cmd, already_waited).await;
+                                let paused = action.is_none()
+                                    && tokio::select! {
+                                        biased;
+                                        () = backend.keyboard_free(cmd) => false,
+                                        _ = changes.changed() => true,
+                                    };
+                                let result = if paused {
+                                    changes.mark_changed();
+                                    Err(anyhow!("Skipped across a local pause"))
+                                } else {
+                                    backend.execute_command(cmd, already_waited).await
+                                };
                                 batch_failed |= !drawing
                                     && !always_allowed
                                     && action.is_none()
                                     && result.is_err();
+                                batch_refused |= result.as_ref().is_err_and(|e| e.is::<Refused>());
                                 result
                             }
                         } else {
@@ -1532,9 +1548,12 @@ impl Session<'_> {
                                 eprintln!("[COMMAND FAILED] {message}");
                                 self.trace
                                     .record("failure", &json!({"command_id":id,"message":message}));
-                                self.notify(SessionEvent::Log(format!(
-                                    "Command failed: {message}"
-                                )));
+                                // The user needn't act on a refusal. Skydive must.
+                                if !e.is::<Refused>() {
+                                    self.notify(SessionEvent::Log(format!(
+                                        "Command failed: {message}"
+                                    )));
+                                }
                             }
                             (Ok(true), _) => {
                                 if let Some(mut readback) = speech {

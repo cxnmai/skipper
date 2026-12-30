@@ -35,6 +35,7 @@ mod readback;
 mod renderer;
 mod sandbox;
 pub mod session;
+mod shield;
 pub mod single_instance;
 mod task_memory;
 mod usage;

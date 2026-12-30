@@ -16,6 +16,7 @@ use crate::{
     renderer::{Renderer, StatusKind},
     sandbox,
     session::SessionEvent,
+    shield::Shield,
 };
 pub use capture::{Capture, OutputTransform};
 use capture::{Monitor, Source, current_compositor};
@@ -90,6 +91,24 @@ impl Backend {
     pub(crate) fn watch_pointer(&mut self, observer: mpsc::UnboundedSender<SessionEvent>) {
         if let Input::Linux(linux) = &mut self.input {
             linux.observer = Some(observer);
+        }
+    }
+
+    /// Hide Skipper's panel from Skydive and refuse input aimed at it.
+    pub(crate) fn shield(&mut self, shield: Shield) {
+        if let Input::Linux(linux) = &mut self.input {
+            linux.shield = Some(shield.clone());
+        }
+        self.capture.shield = Some(shield);
+    }
+
+    /// Before a command that types, let the user finish with Skipper's panel.
+    pub(crate) async fn keyboard_free(&self, cmd: &Value) {
+        if let Input::Linux(linux) = &self.input
+            && let Some(shield) = &linux.shield
+            && linux::uses_keyboard(cmd["type"].as_str().unwrap_or_default(), cmd)
+        {
+            shield.keyboard_free().await;
         }
     }
 

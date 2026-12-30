@@ -24,6 +24,7 @@ use crate::{
     options::Options,
     protocol::Trace,
     session::{ConnectionState, ControlCommand, SessionEvent},
+    shield::{Panel, Shield},
     single_instance::{self, AcquireOutcome, Signal},
     usage,
     wake::{WakeEvent, WakeHandle, WakeKind, WakePhase},
@@ -46,6 +47,7 @@ enum Command {
     Mic { enabled: bool },
     Pause { paused: bool },
     Confirm { id: String, approved: bool },
+    Panel(Panel),
     Clear,
     Ink { visible: bool },
     Stop,
@@ -168,8 +170,14 @@ fn session_update(event: SessionEvent) -> Option<Value> {
     })
 }
 
-fn start(mut opts: Options, voice: bool, events: mpsc::UnboundedSender<Event>) -> Active {
+fn start(
+    mut opts: Options,
+    voice: bool,
+    events: mpsc::UnboundedSender<Event>,
+    shield: Shield,
+) -> Active {
     opts.set_mic(voice);
+    shield.reset();
     let (control, commands) = mpsc::channel(32);
     let cancel = CancellationToken::new();
     let stop = cancel.clone();
@@ -177,10 +185,11 @@ fn start(mut opts: Options, voice: bool, events: mpsc::UnboundedSender<Event>) -
         let (observer, mut updates) = mpsc::unbounded_channel();
         let session = async {
             let trace = Trace::open(opts.trace.as_deref())?;
-            let backend = tokio::select! {
+            let mut backend = tokio::select! {
                 result = Backend::open(&opts) => result?,
                 _ = stop.cancelled() => return Ok(()),
             };
+            backend.shield(shield);
             native::run_controlled(&opts, backend, trace, commands, observer, stop).await
         };
         let forward = async {
@@ -248,6 +257,8 @@ async fn serve(
     let mut signed_in = auth::inspect_status_for(&opts.accounts)
         .await
         .is_signed_in();
+    let shield = Shield::default();
+    let mut passage = shield.passage();
     let mut active: Option<Active> = None;
     let mut agent: Option<mpsc::UnboundedSender<Value>> = None;
     let mut background = opts.background;
@@ -274,6 +285,8 @@ async fn serve(
                 signal = &mut interrupt => return signal,
                 _ = sleep_until(linger), if background && active.is_none() => return Ok(()),
                 Some(signal) = signals.recv() => match signal {
+                    // Skydive picked Skipper in the launcher.
+                    Signal::Activate if active.is_some() && shield.just_launched() => continue,
                     Signal::Activate => {
                         background = false;
                         Event::Update(json!({"activate":output_name().await?}))
@@ -294,7 +307,7 @@ async fn serve(
                             continue;
                         };
                         if let Some(handle) = &wake { handle.set_phase(WakePhase::Active); }
-                        let session = start(opts.clone().for_agent(), false, tx.clone());
+                        let session = start(opts.clone().for_agent(), false, tx.clone(), shield.clone());
                         session.control.try_send(ControlCommand::SubmitText(request.text))?;
                         agent = Some(attach(stream, session.cancel.clone()));
                         active = Some(session);
@@ -306,6 +319,9 @@ async fn serve(
                     }
                 },
                 Some(event) = rx.recv() => event,
+                Ok(()) = passage.changed() => {
+                    Event::Update(json!({"pass":*passage.borrow_and_update()}))
+                }
                 Some(_) = checks.join_next() => continue,
                 line = lines.next_line() => Event::Command(match line? {
                     Some(line) => serde_json::from_str(&line)?,
@@ -326,6 +342,10 @@ async fn serve(
             let mut value = match message {
                 Event::Command(command) => match command {
                         Command::Quit => return Ok(()),
+                        Command::Panel(panel) => {
+                            shield.update(panel);
+                            continue;
+                        }
                         Command::Stop => {
                             if let Some(session) = &active { session.cancel.cancel(); }
                             if let Some(cancel) = &login { cancel.cancel(); }
@@ -381,7 +401,7 @@ async fn serve(
                             if active.is_none() {
                                 if !voice && !matches!(&command,Command::Submit{text} if !text.trim().is_empty()) {continue;}
                                 if let Some(handle) = &wake { handle.set_phase(WakePhase::Active); }
-                                active = Some(start(opts.clone(), voice, tx.clone()));
+                                active = Some(start(opts.clone(), voice, tx.clone(), shield.clone()));
                                 update = json!({"state":"connecting","mic":voice,"ink":opts.overlay()});
                                 if voice { tx.send(Event::Update(update))?; continue; }
                             }

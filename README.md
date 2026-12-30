@@ -34,6 +34,17 @@ binds {
 }
 ```
 
+Skydive can’t see or use Skipper’s own bar. Add this rule to your niri config, for example in `~/.config/niri/cfg/rules.kdl`, and it sees and clicks what is behind the bar instead. It hides the bar from your own screenshots and recordings too.
+
+```kdl
+layer-rule {
+    match namespace="^skipper-panel$"
+    block-out-from "screen-capture"
+}
+```
+
+Without the rule, Skydive sees a gray box there, and its clicks on the box are refused.
+
 Launching again toggles the composer. Placement is built into the layer-shell surface; no window rule is needed. Pond supplies Onest, Pond Gramercy and IBM Plex Mono. Fonts are not bundled.
 
 ### Build from source

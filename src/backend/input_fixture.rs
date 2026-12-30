@@ -49,6 +49,7 @@ case "$*" in
         echo '[{"namespace":"vicinae","output":"DP-2","layer":"Top","keyboard_interactivity":"Exclusive"}]' ;;
     '-c -t jpeg -q 75 -o DP-3 -s 0.375 -') exec "$CAT" portrait.jpg ;;
     '-c -t jpeg -q 75 -o DP-2 -s 0.5 -') exec "$CAT" screen.jpg ;;
+    '-c -t ppm -o DP-2 -s 0.5 -') exec "$CAT" screen.ppm ;;
 esac
 "#,
         )?;
