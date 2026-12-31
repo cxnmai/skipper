@@ -56,10 +56,21 @@ impl Screen {
     }
 
     fn session_with_bindings(self, opts: &Options, niri: Option<&str>) -> Value {
-        let device = platform::instructions(opts.mode, !opts.llm());
         let (w, h) = (self.width, self.height);
+        let device = platform::instructions(opts.mode, !opts.llm());
+        let (size, positions) = if opts.stencil_model().is_some() {
+            (
+                String::new(),
+                "Give every position on a scale from 0 to 1000 in both directions, whatever the shape of the picture: x 0 is the left edge and 1000 the right edge, y 0 is the top edge and 1000 the bottom edge.".to_owned(),
+            )
+        } else {
+            (
+                format!("{w}x{h} "),
+                format!("Click coordinates are in image pixels (0..{w}, 0..{h})."),
+            )
+        };
         let mut context = format!(
-            "You are controlling a {w}x{h} {device} Click coordinates are in image pixels (0..{w}, 0..{h}). When the task is complete, wait for further instructions. Use hangup only when asked to end the session."
+            "You are controlling a {size}{device} {positions} When the task is complete, wait for further instructions. Use hangup only when asked to end the session."
         );
         let directed = opts.planner_enabled();
         if directed {

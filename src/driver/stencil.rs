@@ -5,7 +5,8 @@ use anyhow::{Context, Result, ensure};
 use reqwest::{Client, header, redirect::Policy};
 use serde_json::{Value, json};
 
-use super::model::Reply;
+use super::model::{Reply, Turn};
+use crate::protocol::Screen;
 
 pub(super) const ENDPOINT: &str = "https://cloud.stencil.so/v1/chat/completions";
 
@@ -27,6 +28,31 @@ pub(super) fn client() -> Result<Client> {
         .redirect(Policy::none())
         .default_headers(headers)
         .build()?)
+}
+
+/// DeepSeek mixes up pixels and its own 0 to 1000 scale, unless it is asked for the latter.
+pub(super) fn to_pixels(turn: &mut Turn, screen: Screen) {
+    let scale = |value: &mut f64, size: u32| {
+        let size = f64::from(size);
+        // The far edge is a position too, but not a pixel.
+        if (0.0..=1000.0).contains(value) {
+            *value = (*value * size / 1000.0).min(size - 1.0);
+        } else {
+            *value = f64::NAN;
+        }
+    };
+    for action in &mut turn.actions {
+        for x in [&mut action.x, &mut action.x2].into_iter().flatten() {
+            scale(x, screen.width);
+        }
+        for y in [&mut action.y, &mut action.y2].into_iter().flatten() {
+            scale(y, screen.height);
+        }
+        for [x, y] in action.points.iter_mut().flatten() {
+            scale(x, screen.width);
+            scale(y, screen.height);
+        }
+    }
 }
 
 pub(super) fn request(

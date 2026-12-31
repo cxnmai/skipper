@@ -5,13 +5,12 @@
 //! looks at a still picture, answers with a few steps, and looks again.
 use std::{
     collections::VecDeque,
-    sync::{Arc, OnceLock},
-    time::Instant,
+    sync::Arc,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
 use base64::{Engine as _, prelude::BASE64_STANDARD};
-use image::RgbImage;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 
@@ -34,22 +33,14 @@ pub(crate) use stencil::key as stencil_key;
 const MAX_TURNS: usize = 80;
 /// Older pictures are dropped. The steps and notes that followed them stay.
 const PICTURES: usize = 2;
+/// How long the ripples of a click last, and how far they and the cursor reach
+/// into the area that is compared before a click.
+const MARKS_FADE: Duration = Duration::from_secs(1);
+const MARKS_REACH: f64 = 60.0;
 
 struct Frame {
     captured_at: Instant,
     image: VideoFrame,
-    pixels: OnceLock<Option<RgbImage>>,
-}
-
-impl Frame {
-    fn pixels(&self) -> Option<&RgbImage> {
-        self.pixels
-            .get_or_init(|| {
-                let jpeg = self.image.clone().into_jpeg_bytes().ok()?;
-                Some(image::load_from_memory(&jpeg).ok()?.into_rgb8())
-            })
-            .as_ref()
-    }
 }
 
 /// What the model was looking at when it chose its steps.
@@ -120,6 +111,8 @@ async fn drive(
         looks: 0,
         replied: false,
         drew: false,
+        marks: Vec::new(),
+        doubted: false,
         trace,
     };
     tokio::select! {
@@ -140,11 +133,7 @@ async fn pump(
                 let captured_at = delivery.captured_at();
                 delivery
                     .transmit(async {
-                        frames.send_replace(Some(Arc::new(Frame {
-                            captured_at,
-                            image,
-                            pixels: OnceLock::new(),
-                        })));
+                        frames.send_replace(Some(Arc::new(Frame { captured_at, image })));
                         Ok::<_, anyhow::Error>(())
                     })
                     .await?;
@@ -192,6 +181,10 @@ struct Operator<'a> {
     replied: bool,
     /// So are drawings, which may be wanted for longer.
     drew: bool,
+    /// Where the pointer has been. Skipper's own cursor and ripples show there.
+    marks: Vec<((f64, f64), Instant)>,
+    /// The last step was dropped because its target had changed.
+    doubted: bool,
     trace: &'a Trace,
 }
 
@@ -221,9 +214,9 @@ impl Operator<'_> {
         for _ in 0..MAX_TURNS {
             let running = self.incoming.resumed().await?;
             let view = self.look().await?;
-            self.show(&view, before.as_ref())?;
+            self.show(&view, before.as_ref()).await?;
             let asked = Instant::now();
-            let reply = tokio::select! {
+            let mut reply = tokio::select! {
                 biased;
                 // A correction replaces an answer that did not take it into account.
                 event = self.inbox.recv() => {
@@ -239,6 +232,11 @@ impl Operator<'_> {
                 &json!({"ms":asked.elapsed().as_millis() as u64,"usage":reply.usage}),
             );
             self.history.extend(reply.items);
+            if self.opts.stencil_model().is_some()
+                && let Ok(turn) = &mut reply.turn
+            {
+                stencil::to_pixels(turn, self.screen);
+            }
             let report = match reply.turn {
                 Err(error) => format!("Nothing was run: {error:#}."),
                 Ok(turn) if turn.actions.is_empty() && turn.status != Status::Working => {
@@ -294,7 +292,7 @@ impl Operator<'_> {
     ///
     /// Pictures only ever travel as tool output. In a user message, whatever a
     /// page says would carry the user's authority.
-    fn show(&mut self, view: &View, before: Option<&View>) -> Result<()> {
+    async fn show(&mut self, view: &View, before: Option<&View>) -> Result<()> {
         let said = self
             .notes
             .drain(..)
@@ -322,17 +320,24 @@ impl Operator<'_> {
         if !state.is_empty() {
             state.push('\n');
         }
-        state.push_str(&format!(
-            "Picture: {}x{}.",
-            self.screen.width, self.screen.height
-        ));
+        if self.opts.stencil_model().is_some() {
+            // Its positions don't depend on the size, which only confuses it.
+            state.push_str("The picture follows.");
+        } else {
+            state.push_str(&format!(
+                "Picture: {}x{}.",
+                self.screen.width, self.screen.height
+            ));
+        }
         if view.focus.id.is_some() {
             state.push_str(&format!(" Focused window: {}.", view.focus.name));
         }
         if before.is_some_and(|b| b.frame.image.same_content(&view.frame.image)) {
             state.push_str(" Nothing on the screen has changed since the last one.");
         }
-        let jpeg = view.frame.image.clone().into_jpeg_bytes()?;
+        // Commands are refused while no new pictures come in, so don't hold them up.
+        let image = view.frame.image.clone();
+        let jpeg = tokio::task::spawn_blocking(move || image.into_jpeg_bytes()).await??;
         self.history
             .push(json!({"type":"function_call_output","call_id":id,"output":[
                 {"type":"input_text","text":state},
@@ -349,6 +354,10 @@ impl Operator<'_> {
             self.tell(json!({"type":"computer.label.updated","text":turn.note}))
                 .await?;
         }
+        // The cursor rests where it last was. Older ripples are gone by now.
+        let recent = view.frame.captured_at - MARKS_FADE;
+        let faded = self.marks.partition_point(|(_, at)| *at < recent);
+        self.marks.drain(..faded.saturating_sub(1));
         let mut focus = view.focus.clone();
         let mut report = Vec::new();
         for (index, action) in turn.actions.iter().enumerate() {
@@ -401,11 +410,14 @@ impl Operator<'_> {
                 // Let the step before this one show, including an already delivered capture.
                 picture(&mut self.frames, self.after_action).await?
             };
-            let same = match (view.frame.pixels(), now.pixels()) {
-                (Some(seen), Some(now)) => !stale::changed(seen, now, x, y),
-                _ => false,
-            };
-            if !same {
+            let same = !stale::changed(&view.frame.image, &now.image, x, y);
+            // Skipper's own cursor is no reason to stop, and neither is a target
+            // that never holds still.
+            let marked = self.marks.iter().any(|((left, top), _)| {
+                (x - left).abs() <= MARKS_REACH && (y - top).abs() <= MARKS_REACH
+            });
+            if !std::mem::take(&mut self.doubted) && !same && !marked {
+                self.doubted = true;
                 return Ok(Step::Failed(
                     "the screen changed there since your picture".into(),
                 ));
@@ -413,6 +425,13 @@ impl Operator<'_> {
         }
         if action.types() && self.focus().await?.id != focus.id {
             return Ok(Step::Failed("another window has the keyboard now".into()));
+        }
+        // What a scroll moves there is a change worth noticing.
+        if action.op != Op::Scroll {
+            let spots = [action.x.zip(action.y), action.x2.zip(action.y2)];
+            let now = Instant::now();
+            self.marks
+                .extend(spots.into_iter().flatten().map(|at| (at, now)));
         }
         for command in commands {
             if let Err(why) = self.command(command).await? {

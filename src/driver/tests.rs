@@ -20,7 +20,6 @@ fn captured(at: Instant, shade: u8) -> Arc<Frame> {
     Arc::new(Frame {
         captured_at: at,
         image: VideoFrame::rgb24(2, 2, vec![shade; 12]).unwrap(),
-        pixels: OnceLock::new(),
     })
 }
 
@@ -291,8 +290,11 @@ async fn deepseek_sees_a_screenshot_and_gets_its_action_result() -> Result<()> {
             messages.last().unwrap()["content"],
             "The user says: Press green"
         );
+        let system = messages[0]["content"].as_str().unwrap();
+        assert!(system.contains("from 0 to 1000") && !system.contains("image pixels"));
+        // The middle of the green button, in thousandths of 1280x720.
         respond
-            .send(answer("click_1", json!([click(300, 360)]), "working", ""))
+            .send(answer("click_1", json!([click(234, 500)]), "working", ""))
             .unwrap();
         let (request, respond) = desk.asked().await?;
         let result = request["messages"]
@@ -430,6 +432,64 @@ async fn never_clicks_what_changed_while_the_model_was_thinking() -> Result<()> 
     })
     .await?;
     assert_eq!(pressed, 0);
+    Ok(())
+}
+
+/// Cover the green button, as a page that moved would, or Skipper's own cursor.
+async fn cover_green(desk: &Desk, color: &str) -> Result<()> {
+    desk.renderer
+        .apply(
+            &json!({"type":"computer.ink","tool":"pen","size":80,"color":color,
+            "points":[[200,360],[420,360]]}),
+        )
+        .await?;
+    sleep(Duration::from_millis(400)).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_target_that_keeps_changing_is_refused_only_once() -> Result<()> {
+    let pressed = desk(async |desk| {
+        desk.say("Press green").await?;
+        for (color, outcome) in [("red", "the screen changed there"), ("blue", "done")] {
+            let (_, answer) = desk.asked().await?;
+            cover_green(desk, color).await?;
+            answer
+                .send(turn(json!([click(300, 360)]), "working", ""))
+                .unwrap();
+            let (request, answer) = desk.asked().await?;
+            assert!(told(&request).contains(outcome), "{}", told(&request));
+            answer.send(turn(json!([]), "working", "")).unwrap();
+        }
+        Ok(())
+    })
+    .await?;
+    assert_eq!(pressed, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn its_own_cursor_does_not_stop_the_next_click_there() -> Result<()> {
+    let pressed = desk(async |desk| {
+        desk.say("Press green, then blue").await?;
+        let (_, answer) = desk.asked().await?;
+        answer
+            .send(turn(json!([click(300, 360)]), "working", ""))
+            .unwrap();
+        let (_, answer) = desk.asked().await?;
+        cover_green(desk, "red").await?;
+        // Next to the first click, where the cursor and its ripples are.
+        let steps = json!([click(310, 350), click(960, 480)]);
+        answer.send(turn(steps, "working", "")).unwrap();
+        let (request, _) = desk.asked().await?;
+        assert_eq!(
+            told(&request),
+            "Step 1 (Click): done.\nStep 2 (Click): done."
+        );
+        Ok(())
+    })
+    .await?;
+    assert_eq!(pressed, 2);
     Ok(())
 }
 

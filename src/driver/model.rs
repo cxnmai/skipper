@@ -204,9 +204,7 @@ fn within(x: Option<f64>, y: Option<f64>, screen: Screen) -> Result<(f64, f64)> 
     let (x, y) = x.zip(y).context("this step needs a position")?;
     ensure!(
         (0.0..f64::from(screen.width)).contains(&x) && (0.0..f64::from(screen.height)).contains(&y),
-        "{x:.0},{y:.0} is outside the {}x{} picture",
-        screen.width,
-        screen.height
+        "this position is outside the picture"
     );
     Ok((x, y))
 }

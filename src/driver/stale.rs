@@ -1,16 +1,32 @@
 //! A still picture is a few seconds old by the time the model answers.
-use image::RgbImage;
+use crate::frame::{RawPixelFormat, VideoFrame};
 
 const RADIUS: u32 = 24;
-/// Differences below this are JPEG noise.
+/// Differences below this are noise.
 const NOISE: u8 = 12;
 
+fn pixels(frame: &VideoFrame) -> Option<(u32, u32, &[[u8; 3]])> {
+    match frame {
+        VideoFrame::Raw {
+            format: RawPixelFormat::Rgb24,
+            width,
+            height,
+            data,
+        } => Some((*width, *height, data.as_chunks().0)),
+        _ => None,
+    }
+}
+
 /// Whether what the model aimed at is no longer what is there.
-pub(super) fn changed(seen: &RgbImage, now: &RgbImage, x: f64, y: f64) -> bool {
-    if seen.dimensions() != now.dimensions() {
+pub(super) fn changed(seen: &VideoFrame, now: &VideoFrame, x: f64, y: f64) -> bool {
+    let (Some((width, height, seen)), Some((now_width, now_height, now))) =
+        (pixels(seen), pixels(now))
+    else {
+        return true;
+    };
+    if (width, height) != (now_width, now_height) {
         return true;
     }
-    let (width, height) = seen.dimensions();
     let span = |at: f64, size: u32| {
         let at = (at.max(0.0) as u32).min(size - 1);
         at.saturating_sub(RADIUS)..(at + RADIUS).min(size)
@@ -18,9 +34,14 @@ pub(super) fn changed(seen: &RgbImage, now: &RgbImage, x: f64, y: f64) -> bool {
     let (mut different, mut total) = (0u32, 0u32);
     for row in span(y, height) {
         for column in span(x, width) {
-            let (a, b) = (seen.get_pixel(column, row), now.get_pixel(column, row));
+            let at = (row * width + column) as usize;
             total += 1;
-            different += u32::from(a.0.iter().zip(b.0).any(|(a, b)| a.abs_diff(b) > NOISE));
+            different += u32::from(
+                seen[at]
+                    .iter()
+                    .zip(now[at])
+                    .any(|(a, b)| a.abs_diff(b) > NOISE),
+            );
         }
     }
     // A blinking caret or a hover tint on the edge is not a different target.
@@ -30,7 +51,12 @@ pub(super) fn changed(seen: &RgbImage, now: &RgbImage, x: f64, y: f64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::Rgb;
+    use image::{Rgb, RgbImage};
+
+    fn changed(seen: &RgbImage, now: &RgbImage, x: f64, y: f64) -> bool {
+        let frame = |image: &RgbImage| VideoFrame::from_rgb_image(image.clone()).unwrap();
+        super::changed(&frame(seen), &frame(now), x, y)
+    }
 
     #[test]
     fn a_moved_target_is_noticed_but_noise_and_a_caret_are_not() {
