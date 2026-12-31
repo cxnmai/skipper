@@ -79,6 +79,21 @@ Skipper opens apps through `vicinae open` rather than toggling a shortcut. It ch
 
 Settings live in `~/.config/skipper/config.toml`; local login state lives in `~/.local/state/skipper/auth.json`. XDG directory overrides are respected. The panel reads Pond’s `pond-interface/theme.json` directly.
 
+### Use an ordinary model instead of Skydive
+
+`skipper --bar --driver llm` replaces Skydive with GPT-6 Luna, through the same ChatGPT sign-in. It looks at a screenshot, carries out a few steps, and looks again. That suits forms, lookups and other desktop chores. It is too slow for games or anything that moves. To keep it that way, save it in the settings:
+
+```toml
+# ~/.config/skipper/config.toml
+driver = "llm"
+model = "gpt-6-luna" # any model your account offers that can see images
+```
+
+- It takes typed requests only, and can’t be combined with the planner, voice or wake word.
+- **You approve steps that send, buy, delete, sign in or change the system.** Turning one down ends the request. Skipper goes by what the model says it is pressing and by the name of the control, so a mislabeled button can get past it. Stay present.
+- Skipper skips a click if the screen has changed there since the model looked.
+- Screenshots of the whole display go to OpenAI, and requests count toward your Codex usage.
+
 ## MCP server
 
 Skipper can also be the hands of another agent. `skipper mcp` is a stdio MCP server with one tool, `use_computer`: your agent describes a task, such as filling in a form or looking something up in an app, and Skydive does it on your desktop. Skydive sees the screen and acts on it directly, so your agent doesn’t have to work through screenshots one click at a time.
