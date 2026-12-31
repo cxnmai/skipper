@@ -273,6 +273,7 @@ async fn connect(opts: &Options) -> Result<UnixStream> {
     if let Some(config) = &opts.session_config {
         command.arg("--session-config").arg(config);
     }
+    command.args(opts.driver_args());
     let mut panel = process::isolate_process_group(&mut command)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

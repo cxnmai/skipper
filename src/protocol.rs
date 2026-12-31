@@ -1100,13 +1100,15 @@ pub fn text_event(text: &str) -> Value {
     json!({"event_id":event_id(),"type":"input.text.append","text":text,"source":"typed","submission_id":Uuid::new_v4().to_string()})
 }
 
+pub(crate) const SESSION_CONTEXT_UPDATE: &str =
+    "[Updated session context — apply for the rest of this session]:";
+
 pub fn format_session_context_update(context: &str) -> String {
     let trimmed = context.trim();
     if trimmed.is_empty() {
-        "[Updated session context — apply for the rest of this session]: (cleared — no extra session notes)"
-            .to_owned()
+        format!("{SESSION_CONTEXT_UPDATE} (cleared — no extra session notes)")
     } else {
-        format!("[Updated session context — apply for the rest of this session]:\n{trimmed}")
+        format!("{SESSION_CONTEXT_UPDATE}\n{trimmed}")
     }
 }
 

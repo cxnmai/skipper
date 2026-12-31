@@ -19,7 +19,7 @@ use crate::{
     shield::Shield,
 };
 pub use capture::{Capture, OutputTransform};
-use capture::{Monitor, Source, current_compositor};
+use capture::{Monitor, Source, current_compositor, still_screen};
 use linux::Linux;
 enum Input {
     Sandbox(Vec<String>),
@@ -49,7 +49,12 @@ impl Backend {
             }
             Mode::Linux => {
                 let compositor = current_compositor();
-                let monitor = Monitor::detect(compositor).await?;
+                let mut monitor = Monitor::detect(compositor).await?;
+                if opts.llm()
+                    && let Some((_, _, width, height)) = monitor.logical_rect
+                {
+                    monitor.screen = still_screen(width, height);
+                }
                 let typewriter = opts.typewriter_enabled();
                 let renderer = if opts.overlay() {
                     let target = monitor.output.clone().map(OutputTarget::Name);

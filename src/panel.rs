@@ -267,7 +267,8 @@ async fn serve(
     let mut checks = JoinSet::new();
     let cancel_checks = CancellationToken::new();
     let mut buffer = Vec::new();
-    let mic_available = opts.audio_input.is_none() && crate::options::default_mic_available();
+    let mic_available =
+        opts.audio_input.is_none() && !opts.llm() && crate::options::default_mic_available();
     tx.send(Event::Update(json!({
         "signedIn": signed_in,
         "account": opts.accounts.label(),

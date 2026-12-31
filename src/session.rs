@@ -474,6 +474,22 @@ impl Incoming {
             .await
             .context("Session closed")
     }
+
+    /// Which run of actions this is, or `None` while the user has them paused.
+    pub(crate) fn running(&self) -> Option<u64> {
+        let state = *self.actions.borrow();
+        (!state.paused).then_some(state.generation)
+    }
+
+    /// Wait until actions may run.
+    pub(crate) async fn resumed(&self) -> Result<u64> {
+        let mut actions = self.actions.clone();
+        let state = *actions
+            .wait_for(|state| !state.paused)
+            .await
+            .context("Session closed")?;
+        Ok(state.generation)
+    }
 }
 
 enum Command {
@@ -1060,7 +1076,10 @@ impl Session<'_> {
                         "session.created" => {
                             self.ready.send_replace(true);
                             self.notify(SessionEvent::State(ConnectionState::Connected));
-                            self.notify(SessionEvent::Log("Connected to Skydive".into()));
+                            self.notify(SessionEvent::Log(format!(
+                                "Connected to {}",
+                                self.opts.operator()
+                            )));
                             continue;
                         }
                         "session.closed" => {
@@ -1510,7 +1529,13 @@ impl Session<'_> {
                             // Restart the panel's quiet period once a slow command is done.
                             self.notify(SessionEvent::Working(true));
                         }
-                        results.push(protocol::result(id, self.start, result.is_ok()));
+                        let mut outcome = protocol::result(id, self.start, result.is_ok());
+                        if self.opts.llm()
+                            && let Err(error) = &result
+                        {
+                            outcome["message"] = json!(format!("{error:#}"));
+                        }
+                        results.push(outcome);
                         if !is_wait || result.is_err() {
                             self.debug(format_args!(
                                 "{} {} in {} ms",
