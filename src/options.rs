@@ -961,9 +961,8 @@ mod tests {
     #[test]
     fn a_bar_opened_for_an_agent_keeps_the_chosen_driver() -> Result<()> {
         let chosen = Options::parse_from(["skipper", "--driver", "llm", "--model", "gpt-x", "mcp"]);
-        let bar = Options::try_parse_from(
-            ["skipper", "--bar"].into_iter().chain(chosen.driver_args()),
-        )?;
+        let bar =
+            Options::try_parse_from(["skipper", "--bar"].into_iter().chain(chosen.driver_args()))?;
         bar.validate()?;
         assert!(bar.llm());
         assert_eq!(bar.operator(), "gpt-x");
