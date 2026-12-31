@@ -6,7 +6,7 @@
 use std::{
     collections::VecDeque,
     sync::{Arc, OnceLock},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use anyhow::{Context, Result};
@@ -32,13 +32,9 @@ use model::{Action, Model, Op, Status, Turn};
 const MAX_TURNS: usize = 80;
 /// Older pictures are dropped. The steps and notes that followed them stay.
 const PICTURES: usize = 2;
-/// How long an app may take to react before the model is asked what to do.
-const REACT: Duration = Duration::from_millis(700);
-/// How long the screen may keep moving before it is shown to the model anyway.
-const SETTLE: Duration = Duration::from_millis(1500);
 
 struct Frame {
-    seq: u64,
+    captured_at: Instant,
     image: VideoFrame,
     pixels: OnceLock<Option<RgbImage>>,
 }
@@ -69,7 +65,7 @@ struct Focus {
 enum Event {
     Said(String),
     Context(String),
-    Results(Value),
+    Results(Value, Instant),
 }
 
 /// Operate the desktop with the instructions that Skydive would get in this `offer`.
@@ -114,6 +110,7 @@ async fn drive(
         model,
         history: Vec::new(),
         commands: 0,
+        after_action: None,
         looks: 0,
         replied: false,
         drew: false,
@@ -131,15 +128,14 @@ async fn pump(
     frames: watch::Sender<Option<Arc<Frame>>>,
     events: mpsc::UnboundedSender<Event>,
 ) -> Result<()> {
-    let mut seq = 0;
     while let Some(packet) = outgoing.recv().await {
         match packet {
             Packet::Frame(image, delivery) => {
+                let captured_at = delivery.captured_at();
                 delivery
                     .transmit(async {
-                        seq += 1;
                         frames.send_replace(Some(Arc::new(Frame {
-                            seq,
+                            captured_at,
                             image,
                             pixels: OnceLock::new(),
                         })));
@@ -158,7 +154,7 @@ async fn pump(
                             Event::Said(text)
                         }
                     }
-                    Some("computer.command.results") => Event::Results(event),
+                    Some("computer.command.results") => Event::Results(event, Instant::now()),
                     _ => continue,
                 };
                 let _ = events.send(event);
@@ -183,6 +179,8 @@ struct Operator<'a> {
     model: Model,
     history: Vec<Value>,
     commands: u64,
+    /// Only captures started after the last command result can show its outcome.
+    after_action: Option<Instant>,
     looks: u64,
     /// A reply is on screen, to be cleared by the next request.
     replied: bool,
@@ -216,7 +214,7 @@ impl Operator<'_> {
         let mut before = None;
         for _ in 0..MAX_TURNS {
             let running = self.incoming.resumed().await?;
-            let view = self.look(before.as_ref()).await?;
+            let view = self.look().await?;
             self.show(&view, before.as_ref())?;
             let asked = Instant::now();
             let reply = tokio::select! {
@@ -256,33 +254,13 @@ impl Operator<'_> {
             Event::Said(text) => self.waiting.push_back(text),
             Event::Context(text) => self.notes.push(text),
             // A result nobody waits for any more.
-            Event::Results(_) => {}
+            Event::Results(_, _) => {}
         }
     }
 
-    /// A picture taken after the last step, once the screen has reacted and settled.
-    async fn look(&mut self, before: Option<&View>) -> Result<View> {
-        self.frames
-            .wait_for(Option::is_some)
-            .await
-            .context("Session closed")?;
-        let mut frame = self.latest()?;
-        if let Some(before) = before {
-            // The capture under way may have started before the step.
-            let started = Instant::now();
-            frame = self.after(frame.seq + 1).await?;
-            while frame.image.same_content(&before.frame.image) && started.elapsed() < REACT {
-                frame = self.after(frame.seq).await?;
-            }
-            while started.elapsed() < SETTLE {
-                let next = self.after(frame.seq).await?;
-                let still = next.image.same_content(&frame.image);
-                frame = next;
-                if still {
-                    break;
-                }
-            }
-        }
+    /// Show the first capture started after the last command, without waiting for stillness.
+    async fn look(&mut self) -> Result<View> {
+        let frame = picture(&mut self.frames, self.after_action).await?;
         Ok(View {
             focus: self.focus().await?,
             frame,
@@ -291,17 +269,6 @@ impl Operator<'_> {
 
     fn latest(&self) -> Result<Arc<Frame>> {
         self.frames.borrow().clone().context("No picture yet")
-    }
-
-    async fn after(&mut self, seq: u64) -> Result<Arc<Frame>> {
-        let newer = |frame: &Option<Arc<Frame>>| frame.as_ref().is_some_and(|f| f.seq > seq);
-        let frame = self
-            .frames
-            .wait_for(newer)
-            .await
-            .context("Session closed")?
-            .clone();
-        frame.context("No picture yet")
     }
 
     async fn focus(&self) -> Result<Focus> {
@@ -425,9 +392,8 @@ impl Operator<'_> {
             let now = if index == 0 {
                 self.latest()?
             } else {
-                // Let the step before this one show.
-                let seq = self.latest()?.seq;
-                self.after(seq + 1).await?
+                // Let the step before this one show, including an already delivered capture.
+                picture(&mut self.frames, self.after_action).await?
             };
             let same = match (view.frame.pixels(), now.pixels()) {
                 (Some(seen), Some(now)) => !stale::changed(seen, now, x, y),
@@ -470,11 +436,12 @@ impl Operator<'_> {
             .await?;
         loop {
             let event = self.inbox.recv().await.context("Session closed")?;
-            if let Event::Results(event) = &event
+            if let Event::Results(event, completed_at) = &event
                 && let Some(result) = event["results"]
                     .as_array()
                     .and_then(|results| results.iter().find(|r| r["command_id"] == *id))
             {
+                self.after_action = Some(*completed_at);
                 return Ok(if result["status"] == "succeeded" {
                     Ok(())
                 } else {
@@ -513,6 +480,23 @@ impl Operator<'_> {
 enum Step {
     Done,
     Failed(String),
+}
+
+/// Delivery time alone cannot distinguish a fresh picture from an in-flight old capture.
+async fn picture(
+    frames: &mut watch::Receiver<Option<Arc<Frame>>>,
+    after_action: Option<Instant>,
+) -> Result<Arc<Frame>> {
+    frames
+        .wait_for(|frame| {
+            frame
+                .as_ref()
+                .is_some_and(|frame| after_action.is_none_or(|after| frame.captured_at >= after))
+        })
+        .await
+        .context("Session closed")?
+        .clone()
+        .context("No picture yet")
 }
 
 fn forget_pictures(history: &mut [Value]) {

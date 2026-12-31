@@ -393,6 +393,7 @@ impl Freshness {
 }
 
 pub struct Delivery {
+    captured_at: Instant,
     revision: u64,
     epoch: u64,
     freshness: Arc<Freshness>,
@@ -401,6 +402,11 @@ pub struct Delivery {
 }
 
 impl Delivery {
+    /// When capture began, not when its result reached the peer.
+    pub(crate) fn captured_at(&self) -> Instant {
+        self.captured_at
+    }
+
     pub async fn transmit<E>(self, send: impl Future<Output = Result<(), E>>) -> Result<(), E> {
         let current = || {
             self.freshness.capture.banner_revision() == self.revision
@@ -809,6 +815,7 @@ impl Session<'_> {
             let target = capture.wait_target().await?;
             let epoch = target.epoch();
             let revision = banner.revision();
+            let captured_at = Instant::now();
             let frame = capture.frame_target(&target, revision, encoding).await;
             if !self.freshness.is_current(epoch) {
                 continue;
@@ -869,6 +876,7 @@ impl Session<'_> {
             permit.send(Packet::Frame(
                 frame,
                 Delivery {
+                    captured_at,
                     epoch,
                     revision,
                     freshness: self.freshness.clone(),
@@ -1883,6 +1891,7 @@ impl Session<'_> {
         let (completed, wait) = oneshot::channel();
         (
             Delivery {
+                captured_at: Instant::now(),
                 epoch,
                 revision,
                 freshness: self.freshness.clone(),
@@ -2610,6 +2619,7 @@ mod tests {
             let (completed, wait) = oneshot::channel();
             (
                 Delivery {
+                    captured_at: Instant::now(),
                     epoch,
                     revision: session.freshness.capture.banner_revision(),
                     completed,

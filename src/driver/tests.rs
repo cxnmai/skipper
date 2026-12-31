@@ -7,6 +7,7 @@ use crate::{
 use anyhow::bail;
 use axum::{Json, Router, routing::post};
 use clap::Parser;
+use std::time::Duration;
 use tokio::{
     net::TcpListener,
     sync::oneshot,
@@ -14,6 +15,128 @@ use tokio::{
 };
 
 type Asked = (Value, oneshot::Sender<String>);
+
+fn captured(at: Instant, shade: u8) -> Arc<Frame> {
+    Arc::new(Frame {
+        captured_at: at,
+        image: VideoFrame::rgb24(2, 2, vec![shade; 12]).unwrap(),
+        pixels: OnceLock::new(),
+    })
+}
+
+/// Publish captures on a virtual clock; no renderer, network or wall-clock waits.
+async fn observe(
+    initial: Arc<Frame>,
+    after_action: Option<Instant>,
+    updates: &[(Duration, Arc<Frame>)],
+) -> Result<(Arc<Frame>, Duration)> {
+    let (send, mut frames) = watch::channel(Some(initial));
+    let started = tokio::time::Instant::now();
+    let publish = async {
+        for (delay, frame) in updates {
+            sleep(*delay).await;
+            send.send_replace(Some(frame.clone()));
+        }
+        std::future::pending::<()>().await;
+    };
+    tokio::select! {
+        result = timeout(Duration::from_secs(3), picture(&mut frames, after_action)) => {
+            Ok((result??, started.elapsed()))
+        }
+        _ = publish => unreachable!(),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn observation_first_look_uses_the_available_picture() -> Result<()> {
+    let frame = captured(Instant::now(), 1);
+    let (seen, elapsed) = observe(frame.clone(), None, &[]).await?;
+    assert_eq!(seen.image, frame.image);
+    assert_eq!(elapsed, Duration::ZERO);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn observation_reuses_an_already_captured_post_action_picture() -> Result<()> {
+    let action = Instant::now();
+    let ready = captured(action + Duration::from_millis(1), 2);
+    let (seen, elapsed) = observe(ready.clone(), Some(action), &[]).await?;
+    assert_eq!(seen.image, ready.image);
+    assert_eq!(elapsed, Duration::ZERO);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn observation_instantly_changed_screen_needs_only_one_capture() -> Result<()> {
+    let action = Instant::now();
+    let old = captured(action - Duration::from_millis(1), 1);
+    let ready = captured(action + Duration::from_millis(10), 2);
+    let (seen, elapsed) = observe(
+        old,
+        Some(action),
+        &[(Duration::from_millis(10), ready.clone())],
+    )
+    .await?;
+    assert_eq!(seen.image, ready.image);
+    assert_eq!(elapsed, Duration::from_millis(10));
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn observation_unchanged_screen_needs_no_reaction_or_settle_wait() -> Result<()> {
+    let action = Instant::now();
+    let old = captured(action - Duration::from_millis(1), 1);
+    let unchanged = captured(action + Duration::from_millis(10), 1);
+    let (seen, elapsed) = observe(
+        old,
+        Some(action),
+        &[(Duration::from_millis(10), unchanged.clone())],
+    )
+    .await?;
+    assert_eq!(seen.image, unchanged.image);
+    assert_eq!(seen.captured_at, unchanged.captured_at);
+    assert_eq!(elapsed, Duration::from_millis(10));
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn observation_continually_animating_screen_does_not_wait_for_stillness() -> Result<()> {
+    let action = Instant::now();
+    let old = captured(action - Duration::from_millis(1), 0);
+    let moving: Vec<_> = (1..=200)
+        .map(|n| {
+            (
+                Duration::from_millis(10),
+                captured(action + Duration::from_millis(n * 10), n as u8),
+            )
+        })
+        .collect();
+    let (seen, elapsed) = observe(old, Some(action), &moving).await?;
+    assert_eq!(seen.image, moving[0].1.image);
+    assert_eq!(elapsed, Duration::from_millis(10));
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn observation_rejects_an_in_flight_pre_action_capture() -> Result<()> {
+    let action = Instant::now();
+    let old = captured(action - Duration::from_millis(20), 1);
+    // This different picture is delivered after the action, but capture started before it.
+    let in_flight = captured(action - Duration::from_millis(1), 2);
+    let ready = captured(action + Duration::from_millis(10), 3);
+    let (seen, elapsed) = observe(
+        old,
+        Some(action),
+        &[
+            (Duration::from_millis(10), in_flight),
+            (Duration::from_millis(10), ready.clone()),
+        ],
+    )
+    .await?;
+    assert_eq!(seen.image, ready.image);
+    assert_eq!(elapsed, Duration::from_millis(20));
+    Ok(())
+}
 
 /// A session on the sandbox with a scripted model behind it.
 struct Desk {
