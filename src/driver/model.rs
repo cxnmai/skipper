@@ -1,4 +1,4 @@
-//! The Responses API as an operator: one `act` call per turn.
+//! One `act` call per operator turn, on either model provider.
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -6,6 +6,7 @@ use reqwest::{Client, StatusCode, header};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::stencil;
 use crate::{options::Options, protocol::Screen};
 
 const ENDPOINT: &str = "https://chatgpt.com/backend-api/codex/responses";
@@ -254,6 +255,7 @@ pub(super) struct Model {
     effort: String,
     instructions: String,
     endpoint: String,
+    stencil: bool,
 }
 
 enum Failure {
@@ -264,9 +266,10 @@ enum Failure {
 
 impl Model {
     pub fn new(client: Client, opts: &Options, offer: &Value) -> Self {
+        let model = opts.stencil_model();
         Self {
             client,
-            name: opts.model().to_owned(),
+            name: model.unwrap_or_else(|| opts.model()).to_owned(),
             // Skydive has levels below low that other models don't.
             effort: match opts.reasoning_effort() {
                 "none" | "xlow" => "low",
@@ -274,7 +277,13 @@ impl Model {
             }
             .to_owned(),
             instructions: offer["context"].as_str().unwrap_or_default().to_owned(),
-            endpoint: ENDPOINT.to_owned(),
+            endpoint: if model.is_some() {
+                stencil::ENDPOINT
+            } else {
+                ENDPOINT
+            }
+            .to_owned(),
+            stencil: model.is_some(),
         }
     }
 
@@ -285,12 +294,16 @@ impl Model {
     }
 
     pub async fn next(&self, history: &[Value]) -> Result<Reply> {
-        let request = json!({
-            "model":self.name, "instructions":self.instructions, "input":history,
-            "tools":[tool()], "tool_choice":"required", "parallel_tool_calls":false,
-            "reasoning":{"effort":self.effort}, "include":["reasoning.encrypted_content"],
-            "store":false, "stream":true
-        });
+        let request = if self.stencil {
+            stencil::request(&self.name, &self.instructions, history, tool())
+        } else {
+            json!({
+                "model":self.name, "instructions":self.instructions, "input":history,
+                "tools":[tool()], "tool_choice":"required", "parallel_tool_calls":false,
+                "reasoning":{"effort":self.effort}, "include":["reasoning.encrypted_content"],
+                "store":false, "stream":true
+            })
+        };
         let mut attempt = 1;
         loop {
             match self.ask(&request).await {
@@ -312,13 +325,31 @@ impl Model {
             .client
             .post(&self.endpoint)
             .timeout(TIMEOUT)
-            .header(header::ACCEPT, "text/event-stream")
+            .header(
+                header::ACCEPT,
+                if self.stencil {
+                    "application/json"
+                } else {
+                    "text/event-stream"
+                },
+            )
             .json(request)
             .send()
             .await
             .map_err(|e| Failure::Retry(e.without_url().into()))?;
         let status = response.status();
         if !status.is_success() {
+            if self.stencil {
+                return Err(match status {
+                    StatusCode::UNAUTHORIZED => Failure::Final(anyhow!(
+                        "OMP Pass rejected STENCIL_API_KEY. Use a valid Stencil inference key"
+                    )),
+                    status if status.is_server_error() => {
+                        Failure::Retry(anyhow!("Stencil HTTP {status}"))
+                    }
+                    status => Failure::Final(anyhow!("Stencil HTTP {status}")),
+                });
+            }
             let body = response.text().await.unwrap_or_default();
             let detail = serde_json::from_str::<Value>(&body)
                 .ok()
@@ -349,7 +380,12 @@ impl Model {
             }
             body.extend_from_slice(&chunk);
         }
-        decode(&body).map_err(Failure::Final)
+        if self.stencil {
+            stencil::decode(&body)
+        } else {
+            decode(&body)
+        }
+        .map_err(Failure::Final)
     }
 }
 
@@ -475,6 +511,14 @@ mod tests {
             .map(|event| format!("event: x\ndata: {event}\n\n"))
             .collect::<String>()
             .into_bytes()
+    }
+
+    #[test]
+    fn a_truncated_deepseek_turn_never_yields_steps() {
+        let body = json!({"choices":[{"finish_reason":"length","message":{"tool_calls":[{
+            "id":"c","function":{"name":"act","arguments":r#"{"status":"working","actions":[{"op":"click","x":4,"y":4}]}"#}
+        }]}}]});
+        assert!(stencil::decode(body.to_string().as_bytes()).is_err());
     }
 
     #[test]

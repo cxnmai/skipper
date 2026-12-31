@@ -26,8 +26,10 @@ use crate::{
 
 mod model;
 mod stale;
+mod stencil;
 pub(crate) use model::TURNS;
 use model::{Action, Model, Op, Status, Turn};
+pub(crate) use stencil::key as stencil_key;
 
 const MAX_TURNS: usize = 80;
 /// Older pictures are dropped. The steps and notes that followed them stay.
@@ -77,7 +79,11 @@ pub(crate) async fn run(
     outgoing: mpsc::Receiver<Packet>,
     trace: &Trace,
 ) -> Result<()> {
-    let client = auth::resolve_for(&opts.accounts).await?.client()?;
+    let client = if opts.stencil_model().is_some() {
+        stencil::client()?
+    } else {
+        auth::resolve_for(&opts.accounts).await?.client()?
+    };
     let model = Model::new(client, opts, offer);
     println!(
         "[LLM] {} at {}x{}",

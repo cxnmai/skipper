@@ -79,6 +79,9 @@ async fn output_name() -> Result<String> {
 }
 
 pub async fn run(opts: Options) -> Result<()> {
+    if opts.stencil_model().is_some() {
+        crate::driver::stencil_key()?;
+    }
     ensure!(
         current_compositor() == Compositor::Niri,
         "Skipper needs a Pond niri session"
@@ -254,9 +257,11 @@ async fn serve(
             wake_tx,
         )
     });
-    let mut signed_in = auth::inspect_status_for(&opts.accounts)
-        .await
-        .is_signed_in();
+    let stencil = opts.stencil_model().is_some();
+    let mut signed_in = stencil
+        || auth::inspect_status_for(&opts.accounts)
+            .await
+            .is_signed_in();
     let shield = Shield::default();
     let mut passage = shield.passage();
     let mut active: Option<Active> = None;
@@ -271,7 +276,8 @@ async fn serve(
         opts.audio_input.is_none() && !opts.llm() && crate::options::default_mic_available();
     tx.send(Event::Update(json!({
         "signedIn": signed_in,
-        "account": opts.accounts.label(),
+        "account": if stencil { "OMP Pass" } else { opts.accounts.label() },
+        "chatgpt": !stencil,
         "canMic": mic_available,
         "hasInk": opts.overlay(),
         "hasHistory": opts.task_memory_enabled(),
@@ -352,7 +358,7 @@ async fn serve(
                             if let Some(cancel) = &login { cancel.cancel(); }
                             continue;
                         }
-                        Command::Login if login.is_none() && active.is_none() => {
+                        Command::Login if !stencil && login.is_none() && active.is_none() => {
                             let cancel = CancellationToken::new();
                             login = Some(cancel.clone());
                             let events = tx.clone();
@@ -382,6 +388,7 @@ async fn serve(
                             });
                             continue;
                         }
+                        Command::Usage if stencil => continue,
                         Command::Usage => {
                             if !checks.is_empty() {continue;}
                             let events = tx.clone();

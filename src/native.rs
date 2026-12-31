@@ -212,7 +212,9 @@ pub async fn run(opts: &Options, mut backend: Backend, trace: Trace) -> Result<(
         }
     }
     let interactive_tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-    crate::auth::ensure_cli_auth(&opts.accounts, interactive_tty).await?;
+    if opts.stencil_model().is_none() {
+        crate::auth::ensure_cli_auth(&opts.accounts, interactive_tty).await?;
+    }
     let deadline = tokio::time::Instant::now() + limit;
     let mut worker = if opts.llm() {
         None

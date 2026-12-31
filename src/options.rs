@@ -239,7 +239,7 @@ pub struct Options {
     /// and takes typed requests only (defaults to config.toml or skydive).
     #[arg(long, value_enum)]
     driver: Option<Driver>,
-    /// Model for --driver llm, through your ChatGPT sign-in (default: gpt-6-luna).
+    /// Model for --driver llm (default: gpt-6-luna). Prefix DeepSeek models with stencil/ for OMP Pass.
     #[arg(long, value_name = "MODEL")]
     model: Option<String>,
     /// Model reasoning effort (defaults to config.toml or low).
@@ -343,6 +343,14 @@ impl Options {
             .as_deref()
             .or(self.loaded_config.model.as_deref())
             .unwrap_or(DEFAULT_MODEL)
+    }
+
+    pub(crate) fn stencil_model(&self) -> Option<&str> {
+        if self.llm() {
+            self.model().strip_prefix("stencil/")
+        } else {
+            None
+        }
     }
 
     /// The arguments that make another Skipper process use the same driver.

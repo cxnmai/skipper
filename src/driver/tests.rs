@@ -215,13 +215,22 @@ fn pictures(request: &Value) -> usize {
 
 /// Run a script and return how many of the sandbox's two buttons were pressed.
 async fn desk(script: impl AsyncFnOnce(&mut Desk) -> Result<()>) -> Result<u8> {
-    let opts = Options::parse_from(["skipper", "--driver", "llm", "--bar"]);
+    desk_with("gpt-6-luna", script).await
+}
+
+async fn desk_with(name: &str, script: impl AsyncFnOnce(&mut Desk) -> Result<()>) -> Result<u8> {
+    let opts = Options::parse_from(["skipper", "--driver", "llm", "--bar", "--model", name]);
     opts.validate()?;
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
-    let endpoint = format!("http://{}/responses", listener.local_addr()?);
+    let route = if opts.stencil_model().is_some() {
+        "/chat/completions"
+    } else {
+        "/responses"
+    };
+    let endpoint = format!("http://{}{route}", listener.local_addr()?);
     let (send, asked) = mpsc::unbounded_channel();
     let app = Router::new().route(
-        "/responses",
+        route,
         post(move |Json(request): Json<Value>| async move {
             let (answer, response) = oneshot::channel();
             let _ = send.send((request, answer));
@@ -255,6 +264,59 @@ async fn desk(script: impl AsyncFnOnce(&mut Desk) -> Result<()>) -> Result<u8> {
     .await??;
     server.abort();
     Ok(backend.step - 1)
+}
+
+#[tokio::test]
+async fn deepseek_sees_a_screenshot_and_gets_its_action_result() -> Result<()> {
+    let answer = |id: &str, actions: Value, status: &str, say: &str| {
+        let arguments = json!({"actions":actions,"status":status,"say":say});
+        json!({"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[{
+            "id":id,"type":"function","function":{"name":"act","arguments":arguments.to_string()}
+        }]}}]})
+        .to_string()
+    };
+    let pressed = desk_with("stencil/deepseek/deepseek-v4.1-flash", async |desk| {
+        desk.say("Press green").await?;
+        let (request, respond) = desk.asked().await?;
+        assert_eq!(request["model"], "deepseek/deepseek-v4.1-flash");
+        let messages = request["messages"].as_array().context("Missing messages")?;
+        let picture = &messages[messages.len() - 2];
+        assert!(
+            picture["content"][1]["image_url"]["url"]
+                .as_str()
+                .unwrap()
+                .starts_with("data:image/jpeg;base64,")
+        );
+        assert_eq!(
+            messages.last().unwrap()["content"],
+            "The user says: Press green"
+        );
+        respond
+            .send(answer("click_1", json!([click(300, 360)]), "working", ""))
+            .unwrap();
+        let (request, respond) = desk.asked().await?;
+        let result = request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["tool_call_id"] == "click_1")
+            .context("Missing click result")?;
+        assert_eq!(result["role"], "tool");
+        assert!(
+            result["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("Step 1 (Click): done.")
+        );
+        respond
+            .send(answer("done_1", json!([]), "done", "Pressed green."))
+            .unwrap();
+        assert_eq!(desk.reply().await?, "Pressed green.");
+        Ok(())
+    })
+    .await?;
+    assert_eq!(pressed, 1);
+    Ok(())
 }
 
 #[tokio::test]

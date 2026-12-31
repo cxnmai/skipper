@@ -14,6 +14,7 @@ ShellRoot {
   property bool editing: true
   property bool menu: false
   property bool signedIn: false
+  property bool chatgpt: true
   property string account: ""
   property bool canMic: false
   property bool hasInk: false
@@ -139,7 +140,7 @@ ShellRoot {
       menu = editing = false
       working = true
     }
-    for (const key of ["signedIn", "account", "canMic", "systemAudio", "wake", "hasInk", "mic", "ink", "paused", "working", "level", "status", "usage", "reply", "confirmation", "hasHistory", "history"])
+    for (const key of ["signedIn", "account", "chatgpt", "canMic", "systemAudio", "wake", "hasInk", "mic", "ink", "paused", "working", "level", "status", "usage", "reply", "confirmation", "hasHistory", "history"])
       if (key in update) root[key] = update[key]
     if ("error" in update) error = update.error || ""
     if (update.confirmation || error) { shown = true; menu = false }
@@ -466,9 +467,9 @@ ShellRoot {
           Layout.fillWidth: true
           spacing: 6
           visible: root.menu && !root.confirmation
-          Action { label: "Usage"; visible: root.signedIn; onClicked: { root.historyOpen = false; root.usage = "Checking usage…"; root.send("usage") } }
+          Action { label: "Usage"; visible: root.signedIn && root.chatgpt; onClicked: { root.historyOpen = false; root.usage = "Checking usage…"; root.send("usage") } }
           Action { label: "History"; visible: root.signedIn && root.hasHistory && !root.active; onClicked: { root.historyOpen = true; root.history = "Reading history…"; root.send("history") } }
-          Action { label: "Sign in"; visible: root.signedIn && !root.active; onClicked: root.send("login") }
+          Action { label: "Sign in"; visible: root.signedIn && root.chatgpt && !root.active; onClicked: root.send("login") }
           Action { label: "Clear"; visible: root.active; onClicked: { root.send("clear"); root.menu = false } }
           Action { label: root.ink ? "Hide ink" : "Show ink"; visible: root.active && root.hasInk; onClicked: root.send("ink", {visible:!root.ink}) }
           Action { label: "Quit"; onClicked: root.send("quit") }

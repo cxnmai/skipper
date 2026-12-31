@@ -92,7 +92,15 @@ model = "gpt-6-luna" # any model your account offers that can see images
 - It takes typed requests only, and can’t be combined with the planner, voice or wake word.
 - **The LLM driver executes actions without Skipper approval prompts**, including sending, buying, deleting and system changes. Stay present; use Pause or Stop to interrupt it. The model's own behaviour still applies.
 - Replies that would overlap the bar are drawn below it. Skipper checks the next fresh screenshot after acting and skips a click if the target has changed since the model looked.
-- Screenshots of the whole display go to OpenAI, and requests count toward your Codex usage.
+- With Luna, screenshots of the whole display go to OpenAI, and requests count toward your Codex usage.
+
+To use DeepSeek V4.1 Flash on OMP Pass instead, set `STENCIL_API_KEY` in your shell or secret manager, then run:
+
+```sh
+skipper --bar --driver llm --model stencil/deepseek/deepseek-v4.1-flash
+```
+
+Screenshots go to Stencil Cloud in this mode. DeepSeek runs with thinking off and uses OMP Pass instead of your ChatGPT sign-in.
 
 ## MCP server
 
