@@ -144,7 +144,9 @@ impl Backend {
     }
 
     pub(crate) async fn display_status(&self, text: &str, kind: StatusKind) {
-        if let Some(renderer) = &self.renderer
+        // Skipper's panel shows it instead, and would cover it here.
+        if self.capture.shield.is_none()
+            && let Some(renderer) = &self.renderer
             && let Err(e) = renderer.display_status(text, kind).await
         {
             eprintln!("[OVERLAY] Status failed: {e:#}");

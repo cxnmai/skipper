@@ -40,8 +40,10 @@ ShellRoot {
   readonly property bool active: phase === "connecting" || phase === "connected"
   readonly property bool busy: active || phase === "login"
   readonly property bool compact: !editing && active && !menu && !confirmation && !error
+  // A short status fits in the bar. A longer one opens it.
+  readonly property bool brief: compact && !paused && status.length > 0 && status.length <= 36
   readonly property bool typing: editing && signedIn && !confirmation && phase !== "login"
-  readonly property string caption: paused ? "Paused" : phase === "connecting" ? "Connecting"
+  readonly property string caption: brief ? status : paused ? "Paused" : phase === "connecting" ? "Connecting"
     : phase === "login" ? "Signing in" : agent ? "Working for " + agent
     : working ? "Working" : mic ? "Listening" : "Skipper"
 
@@ -280,7 +282,7 @@ ShellRoot {
       readonly property Item content: Window.contentItem
       onContentChanged: if (content) content.focus = true
       width: Math.min(popup.width - 22, root.compact && !detail.visible
-          ? (root.mic ? 292 : 258) + (root.agent ? 96 : 0) : root.signedIn || root.menu || detail.visible ? 424 : 330)
+          ? Math.min(424, Math.max(258 + (root.agent ? 96 : 0), headline.implicitWidth + 150) + (root.mic ? 34 : 0)) : root.signedIn || root.menu || detail.visible ? 424 : 330)
       height: 52 + (detail.visible ? detail.implicitHeight + 14 : 0)
       radius: height > 56 ? Pond.PanelStyle.radius : 26
       Behavior on width { Pond.Motion {} }
@@ -327,6 +329,7 @@ ShellRoot {
           Layout.fillHeight: true
           clip: true
           LabelText {
+            id: headline
             anchors.fill: parent
             visible: !root.typing || !editor.text
             text: root.confirmation ? "Review action" : root.typing ? (root.active ? "Add a follow-up" : "Ask Skipper") : root.caption
@@ -424,7 +427,7 @@ ShellRoot {
         anchors { left: parent.left; right: parent.right; top: bar.bottom; margins: 14; topMargin: 0 }
         spacing: 9
         readonly property string message: root.confirmation ? root.confirmation.title + (root.confirmation.detail ? "\n" + root.confirmation.detail : "")
-            : root.error || root.status || (root.menu ? (root.historyOpen ? root.history : root.usage) : root.editing || !root.hasInk || !root.ink ? root.reply : "")
+            : root.error || (root.brief ? "" : root.status) || (root.menu ? (root.historyOpen ? root.history : root.usage) : root.editing || !root.hasInk || !root.ink ? root.reply : "")
         visible: !!message || root.menu || root.wake || root.systemAudio
         Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Pond.PanelStyle.outline }
         Flickable {
