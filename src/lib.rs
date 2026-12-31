@@ -15,6 +15,7 @@ pub mod backend;
 pub mod config;
 mod cursor;
 pub mod demo;
+mod driver;
 pub mod frame;
 pub mod ice;
 mod ink;

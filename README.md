@@ -79,6 +79,29 @@ Skipper opens apps through `vicinae open` rather than toggling a shortcut. It ch
 
 Settings live in `~/.config/skipper/config.toml`; local login state lives in `~/.local/state/skipper/auth.json`. XDG directory overrides are respected. The panel reads Pond’s `pond-interface/theme.json` directly.
 
+### Use an ordinary model instead of Skydive
+
+`skipper --bar --driver llm` replaces Skydive with GPT-6 Luna, through the same ChatGPT sign-in. It looks at a screenshot, carries out a few steps, and looks again. That suits forms, lookups and other desktop chores. It is too slow for games or anything that moves. To keep it that way, save it in the settings:
+
+```toml
+# ~/.config/skipper/config.toml
+driver = "llm"
+model = "gpt-6-luna" # any model your account offers that can see images
+```
+
+- It takes typed requests only, and can’t be combined with the planner, voice or wake word.
+- **The LLM driver executes actions without Skipper approval prompts**, including sending, buying, deleting and system changes. Stay present; use Pause or Stop to interrupt it. The model's own behaviour still applies.
+- Replies that would overlap the bar are drawn below it. Skipper checks the next fresh screenshot after acting and skips a click if the target has changed since the model looked.
+- With Luna, screenshots of the whole display go to OpenAI, and requests count toward your Codex usage.
+
+To use DeepSeek V4.1 Flash on OMP Pass instead, set `STENCIL_API_KEY` in your shell or secret manager, then run:
+
+```sh
+skipper --bar --driver llm --model stencil/deepseek/deepseek-v4.1-flash
+```
+
+Screenshots go to Stencil Cloud in this mode. DeepSeek runs with thinking off and uses OMP Pass instead of your ChatGPT sign-in.
+
 ## MCP server
 
 Skipper can also be the hands of another agent. `skipper mcp` is a stdio MCP server with one tool, `use_computer`: your agent describes a task, such as filling in a form or looking something up in an app, and Skydive does it on your desktop. Skydive sees the screen and acts on it directly, so your agent doesn’t have to work through screenshots one click at a time.

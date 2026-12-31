@@ -393,6 +393,7 @@ impl Freshness {
 }
 
 pub struct Delivery {
+    captured_at: Instant,
     revision: u64,
     epoch: u64,
     freshness: Arc<Freshness>,
@@ -401,6 +402,11 @@ pub struct Delivery {
 }
 
 impl Delivery {
+    /// When capture began, not when its result reached the peer.
+    pub(crate) fn captured_at(&self) -> Instant {
+        self.captured_at
+    }
+
     pub async fn transmit<E>(self, send: impl Future<Output = Result<(), E>>) -> Result<(), E> {
         let current = || {
             self.freshness.capture.banner_revision() == self.revision
@@ -473,6 +479,22 @@ impl Incoming {
             })
             .await
             .context("Session closed")
+    }
+
+    /// Which run of actions this is, or `None` while the user has them paused.
+    pub(crate) fn running(&self) -> Option<u64> {
+        let state = *self.actions.borrow();
+        (!state.paused).then_some(state.generation)
+    }
+
+    /// Wait until actions may run.
+    pub(crate) async fn resumed(&self) -> Result<u64> {
+        let mut actions = self.actions.clone();
+        let state = *actions
+            .wait_for(|state| !state.paused)
+            .await
+            .context("Session closed")?;
+        Ok(state.generation)
     }
 }
 
@@ -793,6 +815,7 @@ impl Session<'_> {
             let target = capture.wait_target().await?;
             let epoch = target.epoch();
             let revision = banner.revision();
+            let captured_at = Instant::now();
             let frame = capture.frame_target(&target, revision, encoding).await;
             if !self.freshness.is_current(epoch) {
                 continue;
@@ -853,6 +876,7 @@ impl Session<'_> {
             permit.send(Packet::Frame(
                 frame,
                 Delivery {
+                    captured_at,
                     epoch,
                     revision,
                     freshness: self.freshness.clone(),
@@ -1060,7 +1084,10 @@ impl Session<'_> {
                         "session.created" => {
                             self.ready.send_replace(true);
                             self.notify(SessionEvent::State(ConnectionState::Connected));
-                            self.notify(SessionEvent::Log("Connected to Skydive".into()));
+                            self.notify(SessionEvent::Log(format!(
+                                "Connected to {}",
+                                self.opts.operator()
+                            )));
                             continue;
                         }
                         "session.closed" => {
@@ -1510,7 +1537,13 @@ impl Session<'_> {
                             // Restart the panel's quiet period once a slow command is done.
                             self.notify(SessionEvent::Working(true));
                         }
-                        results.push(protocol::result(id, self.start, result.is_ok()));
+                        let mut outcome = protocol::result(id, self.start, result.is_ok());
+                        if self.opts.llm()
+                            && let Err(error) = &result
+                        {
+                            outcome["message"] = json!(format!("{error:#}"));
+                        }
+                        results.push(outcome);
                         if !is_wait || result.is_err() {
                             self.debug(format_args!(
                                 "{} {} in {} ms",
@@ -1858,6 +1891,7 @@ impl Session<'_> {
         let (completed, wait) = oneshot::channel();
         (
             Delivery {
+                captured_at: Instant::now(),
                 epoch,
                 revision,
                 freshness: self.freshness.clone(),
@@ -2457,7 +2491,7 @@ mod tests {
             drop(tx);
             let mut commands = std::pin::pin!(session.commands(backend, rx, false));
             assert!(futures_util::poll!(&mut commands).is_pending());
-            let Request::Apply(text, applied) = requests.try_recv()? else {
+            let Request::Apply(text, _, applied) = requests.try_recv()? else {
                 panic!()
             };
             assert_eq!(text["tool"], "text1");
@@ -2467,7 +2501,7 @@ mod tests {
             applied.send(Ok(Applied::default())).unwrap();
             commands.await?;
             assert!(futures_util::poll!(&mut clear).is_pending());
-            let Request::Apply(cmd, applied) = requests.try_recv()? else {
+            let Request::Apply(cmd, _, applied) = requests.try_recv()? else {
                 panic!()
             };
             assert_eq!(cmd["type"], "annotations.clear");
@@ -2484,7 +2518,7 @@ mod tests {
         // Reverse order: an in-flight local clear must finish before a new text1 prints.
         let mut clear = std::pin::pin!(session.clear_overlay(Some(&renderer)));
         assert!(futures_util::poll!(&mut clear).is_pending());
-        let Request::Apply(cmd, clear_applied) = requests.try_recv()? else {
+        let Request::Apply(cmd, _, clear_applied) = requests.try_recv()? else {
             panic!()
         };
         assert_eq!(cmd["type"], "annotations.clear");
@@ -2504,7 +2538,7 @@ mod tests {
             .unwrap();
         clear.await?;
         assert!(futures_util::poll!(&mut commands).is_pending());
-        let Request::Apply(text, text_applied) = requests.try_recv()? else {
+        let Request::Apply(text, _, text_applied) = requests.try_recv()? else {
             panic!()
         };
         assert_eq!(text["text"], "after clear");
@@ -2585,6 +2619,7 @@ mod tests {
             let (completed, wait) = oneshot::channel();
             (
                 Delivery {
+                    captured_at: Instant::now(),
                     epoch,
                     revision: session.freshness.capture.banner_revision(),
                     completed,
@@ -4514,7 +4549,7 @@ mod tests {
         let input_task = tokio::spawn(async move {
             while let Some(req) = input_requests.recv().await {
                 match req {
-                    Request::Apply(_, reply) => {
+                    Request::Apply(_, _, reply) => {
                         clicks.fetch_add(1, Ordering::Relaxed);
                         let _ = reply.send(Ok(crate::renderer::Applied {
                             step: 2,

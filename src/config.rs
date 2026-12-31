@@ -17,9 +17,21 @@ pub const CONFIG_TOML_NAME: &str = "config.toml";
 pub const LEGACY_JSON_NAME: &str = "session.json";
 pub const REASONING_EFFORTS: &[&str] = &["none", "xlow", "low", "medium", "high", "xhigh"];
 pub const DEFAULT_REASONING_EFFORT: &str = "low";
+pub const DEFAULT_MODEL: &str = "gpt-6-luna";
 pub const DEFAULT_FPS: f64 = 10.0;
 pub const DEFAULT_MIC: bool = true;
 pub const PLANNER_INTERVAL: std::ops::RangeInclusive<u64> = 5..=3600;
+
+/// Who operates the desktop.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum Driver {
+    /// OpenAI Skydive, live over WebRTC.
+    #[default]
+    Skydive,
+    /// An ordinary vision model that works from screenshots.
+    Llm,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
@@ -103,15 +115,7 @@ impl PlannerConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
-        ensure!(
-            !self.model.is_empty()
-                && self.model.len() <= 128
-                && !self
-                    .model
-                    .chars()
-                    .any(|c| c.is_control() || c.is_whitespace()),
-            "Use a non-empty planner model name without spaces"
-        );
+        validate_model(&self.model).context("Invalid planner model")?;
         ensure!(
             is_identifier(&self.reasoning_effort),
             "Use a planner reasoning_effort such as low, medium, high or xhigh"
@@ -131,6 +135,16 @@ impl PlannerConfig {
             tier => Some(tier),
         }
     }
+}
+
+pub(crate) fn validate_model(name: &str) -> Result<()> {
+    ensure!(
+        !name.is_empty()
+            && name.len() <= 128
+            && !name.chars().any(|c| c.is_control() || c.is_whitespace()),
+        "Use a non-empty model name without spaces"
+    );
+    Ok(())
 }
 
 fn is_identifier(value: &str) -> bool {
@@ -247,6 +261,12 @@ pub struct ConfigFile {
     pub speak_labels: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage_reminders: Option<bool>,
+    /// `skydive` (default) or `llm`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub driver: Option<Driver>,
+    /// The model that `driver = "llm"` uses.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -279,6 +299,9 @@ impl ConfigFile {
 
     pub fn validate(&self) -> Result<()> {
         self.actions.validate()?;
+        if let Some(model) = &self.model {
+            validate_model(model)?;
+        }
         if let Some(effort) = &self.reasoning_effort {
             ensure!(
                 REASONING_EFFORTS.contains(&effort.as_str()),

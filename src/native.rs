@@ -16,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     backend::Backend,
+    driver,
     frame::{
         FrameEncoding, MAX_MEDIA_PACKET_SIZE, RAW_FRAME_HEADER_LEN, REPEAT_FRAME_MAGIC, VideoFrame,
         encode_raw_header,
@@ -211,9 +212,16 @@ pub async fn run(opts: &Options, mut backend: Backend, trace: Trace) -> Result<(
         }
     }
     let interactive_tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-    crate::auth::ensure_cli_auth(&opts.accounts, interactive_tty).await?;
+    if opts.stencil_model().is_none() {
+        crate::auth::ensure_cli_auth(&opts.accounts, interactive_tty).await?;
+    }
     let deadline = tokio::time::Instant::now() + limit;
-    let mut worker = Worker::start("skipper-rtc", [])?;
+    let mut worker = if opts.llm() {
+        None
+    } else {
+        Some(Worker::start("skipper-rtc", [])?)
+    };
+    let screen = backend.screen;
     let ice = Arc::new(Mutex::new(IceTracker::default()));
     let (session, events, peer) = session::pair(opts, &trace, &backend.capture);
     let session = session.with_ice_tracker(Arc::clone(&ice));
@@ -222,22 +230,30 @@ pub async fn run(opts: &Options, mut backend: Backend, trace: Trace) -> Result<(
     let mut interrupted = false;
     let result = {
         let exchange = async {
-            handshake(
-                opts,
-                &backend,
-                &mut worker,
-                &trace,
-                session.planner_client(),
-                session.memory.clone(),
-                &ice,
-            )
-            .await?;
-            let stdin = worker.writer.take().context("Media input closed")?;
-            // Finish writing any in-flight packet before closing the pipe.
-            writer = Some(tokio::spawn(write(stdin, peer.outgoing)));
-            tokio::select! {
-                result = session.run(&mut backend,events) => result?,
-                result = read(&mut worker.reader, peer.incoming, &ice) => result?,
+            if let Some(worker) = &mut worker {
+                handshake(
+                    opts,
+                    &backend,
+                    worker,
+                    &trace,
+                    session.planner_client(),
+                    session.memory.clone(),
+                    &ice,
+                )
+                .await?;
+                let stdin = worker.writer.take().context("Media input closed")?;
+                // Finish writing any in-flight packet before closing the pipe.
+                writer = Some(tokio::spawn(write(stdin, peer.outgoing)));
+                tokio::select! {
+                    result = session.run(&mut backend,events) => result?,
+                    result = read(&mut worker.reader, peer.incoming, &ice) => result?,
+                }
+            } else {
+                let offer = screen.prepare_session(opts, &backend.capture).await?;
+                tokio::select! {
+                    result = session.run(&mut backend, events) => result?,
+                    result = driver::run(opts, screen, &offer, peer.incoming, peer.outgoing, &trace) => result?,
+                }
             }
             ensure!(
                 *ready.borrow(),
@@ -268,7 +284,10 @@ pub async fn run(opts: &Options, mut backend: Backend, trace: Trace) -> Result<(
     };
     trace.record("end", &json!({"transport":"rust"}));
     let close = async {
-        let drained = timeout(Duration::from_secs(3), drain(&mut worker, &trace)).await;
+        let Some(worker) = &mut worker else {
+            return Ok(());
+        };
+        let drained = timeout(Duration::from_secs(3), drain(worker, &trace)).await;
         if drained.is_err() {
             let _ = worker.child.kill().await;
         }
@@ -352,7 +371,12 @@ pub async fn run_controlled(
         }
     }
 
-    let mut worker = match Worker::start("skipper-rtc", []) {
+    let started = if opts.llm() {
+        Ok(None)
+    } else {
+        Worker::start("skipper-rtc", []).map(Some)
+    };
+    let mut worker = match started {
         Ok(worker) => worker,
         Err(e) => {
             let reset = backend.reset().await;
@@ -366,6 +390,7 @@ pub async fn run_controlled(
         }
     };
 
+    let screen = backend.screen;
     let ice = Arc::new(Mutex::new(IceTracker::default()));
     let (session, events, peer) = session::pair(opts, &trace, &backend.capture);
     let session = session
@@ -384,21 +409,29 @@ pub async fn run_controlled(
 
     let result = {
         let exchange = async {
-            handshake(
-                opts,
-                &backend,
-                &mut worker,
-                &trace,
-                session.planner_client(),
-                session.memory.clone(),
-                &ice,
-            )
-            .await?;
-            let stdin = worker.writer.take().context("Media input closed")?;
-            writer = Some(tokio::spawn(write(stdin, peer.outgoing)));
-            tokio::select! {
-                result = session.run_with_control(&mut backend, events, Some(control)) => result?,
-                result = read(&mut worker.reader, peer.incoming, &ice) => result?,
+            if let Some(worker) = &mut worker {
+                handshake(
+                    opts,
+                    &backend,
+                    worker,
+                    &trace,
+                    session.planner_client(),
+                    session.memory.clone(),
+                    &ice,
+                )
+                .await?;
+                let stdin = worker.writer.take().context("Media input closed")?;
+                writer = Some(tokio::spawn(write(stdin, peer.outgoing)));
+                tokio::select! {
+                    result = session.run_with_control(&mut backend, events, Some(control)) => result?,
+                    result = read(&mut worker.reader, peer.incoming, &ice) => result?,
+                }
+            } else {
+                let offer = screen.prepare_session(opts, &backend.capture).await?;
+                tokio::select! {
+                    result = session.run_with_control(&mut backend, events, Some(control)) => result?,
+                    result = driver::run(opts, screen, &offer, peer.incoming, peer.outgoing, &trace) => result?,
+                }
             }
             ensure!(
                 *ready.borrow(),
@@ -438,7 +471,10 @@ pub async fn run_controlled(
 
     trace.record("end", &json!({"transport":"rust"}));
     let close = async {
-        let drained = timeout(Duration::from_secs(3), drain(&mut worker, &trace)).await;
+        let Some(worker) = &mut worker else {
+            return Ok(());
+        };
+        let drained = timeout(Duration::from_secs(3), drain(worker, &trace)).await;
         if drained.is_err() {
             let _ = worker.child.kill().await;
         }

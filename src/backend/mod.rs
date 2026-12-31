@@ -9,7 +9,7 @@ use tokio::{sync::mpsc, time::sleep};
 
 use crate::{
     actions::Actions,
-    ink::{Tone, is_drawing},
+    ink::{Tone, is_drawing, is_reply},
     options::{Mode, Options},
     overlay::OutputTarget,
     protocol::Screen,
@@ -19,7 +19,7 @@ use crate::{
     shield::Shield,
 };
 pub use capture::{Capture, OutputTransform};
-use capture::{Monitor, Source, current_compositor};
+use capture::{Monitor, Source, current_compositor, still_screen};
 use linux::Linux;
 enum Input {
     Sandbox(Vec<String>),
@@ -49,7 +49,12 @@ impl Backend {
             }
             Mode::Linux => {
                 let compositor = current_compositor();
-                let monitor = Monitor::detect(compositor).await?;
+                let mut monitor = Monitor::detect(compositor).await?;
+                if opts.llm()
+                    && let Some((_, _, width, height)) = monitor.logical_rect
+                {
+                    monitor.screen = still_screen(width, height);
+                }
                 let typewriter = opts.typewriter_enabled();
                 let renderer = if opts.overlay() {
                     let target = monitor.output.clone().map(OutputTarget::Name);
@@ -139,7 +144,9 @@ impl Backend {
     }
 
     pub(crate) async fn display_status(&self, text: &str, kind: StatusKind) {
-        if let Some(renderer) = &self.renderer
+        // Skipper's panel shows it instead, and would cover it here.
+        if self.capture.shield.is_none()
+            && let Some(renderer) = &self.renderer
             && let Err(e) = renderer.display_status(text, kind).await
         {
             eprintln!("[OVERLAY] Status failed: {e:#}");
@@ -196,11 +203,16 @@ impl Backend {
             self.capture.clear_banner();
         }
         if is_drawing(kind) {
+            let panel = if is_reply(cmd) {
+                self.capture.panel_area()
+            } else {
+                None
+            };
             let applied = self
                 .renderer
                 .as_ref()
                 .context("Overlay unavailable")?
-                .apply(cmd)
+                .apply_avoiding(cmd, panel)
                 .await?;
             return Ok(applied.cleared);
         }

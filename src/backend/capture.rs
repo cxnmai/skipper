@@ -125,6 +125,18 @@ pub(crate) fn scale_screen(width: u32, height: u32) -> Result<Screen> {
     })
 }
 
+/// The size for a model that studies still pictures: the display's own, up to
+/// 1920 pixels. Small targets get lost in Skydive's 720 lines.
+pub(crate) fn still_screen(width: u32, height: u32) -> Screen {
+    let scale = (1920.0 / f64::from(width.max(height))).min(1.0);
+    let side = |n: u32| ((f64::from(n) * scale).round() as u32).next_multiple_of(2);
+    Screen {
+        width: side(width),
+        height: side(height),
+        ink: false,
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub enum OutputTransform {
     Normal,
@@ -574,6 +586,16 @@ impl Capture {
             .unwrap();
         ensure!(!display.is_closed(), "Display unavailable");
         Ok(CaptureTarget::Linux(target))
+    }
+
+    /// The panel can cover the overlay even when it is hidden from capture.
+    pub(super) fn panel_area(&self) -> Option<Area> {
+        let Source::Linux(target) = &self.source else {
+            return None;
+        };
+        let current = target.borrow();
+        let output = current.as_ref()?.monitor.output.as_deref();
+        self.shield.as_ref()?.area(output)
     }
 
     pub(crate) fn niri_output(&self) -> Result<Option<String>> {
@@ -1036,6 +1058,20 @@ mod tests {
         assert!(!desktop.capture.has_banner());
         assert!(desktop.capture.jpeg().await? == plain);
         Ok(())
+    }
+
+    #[test]
+    fn still_pictures_keep_the_display_size_up_to_a_limit() {
+        for (display, expected) in [
+            ((1920, 1200), (1920, 1200)),
+            ((1366, 768), (1366, 768)),
+            ((3840, 2160), (1920, 1080)),
+            ((1440, 2560), (1080, 1920)),
+            ((1707, 1067), (1708, 1068)),
+        ] {
+            let screen = still_screen(display.0, display.1);
+            assert_eq!((screen.width, screen.height), expected);
+        }
     }
 
     #[test]

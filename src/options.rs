@@ -15,9 +15,9 @@ use crate::{
     actions::Actions,
     audio_devices::{normalize_device_name, validate_device_name},
     config::{
-        ConfigFile, DEFAULT_FPS, DEFAULT_REASONING_EFFORT, PlannerConfig, PlannerMode,
-        PlannerTools, default_config_dir, parse_rtc_http_proxy, resolve_load_path_in,
-        resolve_save_path_in,
+        ConfigFile, DEFAULT_FPS, DEFAULT_MODEL, DEFAULT_REASONING_EFFORT, Driver, PlannerConfig,
+        PlannerMode, PlannerTools, default_config_dir, parse_rtc_http_proxy, resolve_load_path_in,
+        resolve_save_path_in, validate_model,
     },
 };
 
@@ -235,13 +235,20 @@ pub struct Options {
     /// Send an additional instruction on reaching the second sandbox button.
     #[arg(long, default_value = "", hide = true)]
     pub steer_on_step2: String,
+    /// Who operates the desktop: Skydive, or an ordinary vision model that works from screenshots
+    /// and takes typed requests only (defaults to config.toml or skydive).
+    #[arg(long, value_enum)]
+    driver: Option<Driver>,
+    /// Model for --driver llm (default: gpt-6-luna). Prefix DeepSeek models with stencil/ for OMP Pass.
+    #[arg(long, value_name = "MODEL")]
+    model: Option<String>,
     /// Model reasoning effort (defaults to config.toml or low).
     #[arg(long, value_parser = ["none", "xlow", "low", "medium", "high", "xhigh"])]
     reasoning_effort: Option<String>,
     /// Screen captures per second, up to 30 (defaults to config.toml or 10).
     #[arg(long)]
     fps: Option<f64>,
-    /// Session limit in seconds. Defaults to 35 for non-interactive sessions.
+    /// Session limit in seconds. Defaults to 35 for non-interactive sessions, or 300 with --driver llm.
     #[arg(long, value_name = "SECONDS")]
     timeout: Option<f64>,
     /// Disconnect after this many seconds of inactivity in --bar. Disabled by default.
@@ -326,6 +333,49 @@ impl Options {
         self.audio_input.is_none()
     }
 
+    /// Whether an ordinary model operates the desktop in place of Skydive.
+    pub fn llm(&self) -> bool {
+        self.driver.or(self.loaded_config.driver) == Some(Driver::Llm)
+    }
+
+    pub fn model(&self) -> &str {
+        self.model
+            .as_deref()
+            .or(self.loaded_config.model.as_deref())
+            .unwrap_or(DEFAULT_MODEL)
+    }
+
+    pub(crate) fn stencil_model(&self) -> Option<&str> {
+        if self.llm() {
+            self.model().strip_prefix("stencil/")
+        } else {
+            None
+        }
+    }
+
+    /// The arguments that make another Skipper process use the same driver.
+    pub(crate) fn driver_args(&self) -> Vec<&str> {
+        let mut args = Vec::new();
+        if let Some(driver) = self.driver {
+            args.extend([
+                "--driver",
+                match driver {
+                    Driver::Skydive => "skydive",
+                    Driver::Llm => "llm",
+                },
+            ]);
+        }
+        if let Some(model) = &self.model {
+            args.extend(["--model", model]);
+        }
+        args
+    }
+
+    /// The name of whatever operates the desktop.
+    pub(crate) fn operator(&self) -> &str {
+        if self.llm() { self.model() } else { "Skydive" }
+    }
+
     pub fn planner_enabled(&self) -> bool {
         let enabled = self.planner
             || self
@@ -392,6 +442,9 @@ impl Options {
     }
 
     pub fn mic(&self) -> bool {
+        if self.llm() {
+            return false;
+        }
         if let Some(enabled) = self.session_mic {
             return enabled;
         }
@@ -453,6 +506,9 @@ impl Options {
     }
 
     pub fn system_audio(&self) -> bool {
+        if self.llm() {
+            return false;
+        }
         if let Some(enabled) = self.session_system_audio {
             return enabled;
         }
@@ -468,7 +524,9 @@ impl Options {
     }
 
     pub fn play_audio(&self) -> bool {
-        if self.play_audio {
+        if self.llm() {
+            false
+        } else if self.play_audio {
             true
         } else {
             self.native_audio_ok() && self.loaded_config.play_audio.unwrap_or(false)
@@ -511,7 +569,7 @@ impl Options {
     }
 
     pub fn task_memory_enabled(&self) -> bool {
-        if self.no_task_memory {
+        if self.no_task_memory || self.llm() {
             false
         } else {
             self.task_memory || self.loaded_config.task_memory.unwrap_or(false)
@@ -529,7 +587,7 @@ impl Options {
     }
 
     pub fn wake_word_enabled(&self) -> bool {
-        if self.no_wake_word {
+        if self.no_wake_word || self.llm() {
             false
         } else if self.wake_word {
             true
@@ -646,6 +704,8 @@ impl Options {
             (self.play_audio, "--play-audio"),
             (self.speaker_device.is_some(), "--speaker-device"),
             (self.speak_labels, "--speak-labels"),
+            (self.driver.is_some(), "--driver"),
+            (self.model.is_some(), "--model"),
             (self.reasoning_effort.is_some(), "--reasoning-effort"),
             (self.fps.is_some(), "--fps"),
             (self.timeout.is_some(), "--timeout"),
@@ -742,6 +802,23 @@ impl Options {
             return Ok(());
         }
         self.planner_config().validate()?;
+        if self.llm() {
+            validate_model(self.model())?;
+            ensure!(
+                !self.planner_enabled(),
+                "The planner directs Skydive. Turn it off to use the llm driver"
+            );
+            ensure!(
+                !self.mic
+                    && !self.system_audio
+                    && !self.play_audio
+                    && !self.wake_word
+                    && self.audio_input.is_none(),
+                "The llm driver takes typed requests only, without audio"
+            );
+        } else {
+            ensure!(self.model.is_none(), "--model requires --driver llm");
+        }
         if self.planner_prepare {
             ensure!(
                 self.prompt.as_deref().is_some_and(|s| !s.trim().is_empty()),
@@ -827,7 +904,10 @@ impl Options {
     pub fn limit(&self) -> Option<Duration> {
         self.timeout_secs()
             .map(Duration::from_secs_f64)
-            .or_else(|| (!self.bar && !self.wake_word_enabled()).then_some(Duration::from_secs(35)))
+            .or_else(|| {
+                let seconds = if self.llm() { 300 } else { 35 };
+                (!self.bar && !self.wake_word_enabled()).then_some(Duration::from_secs(seconds))
+            })
     }
 
     pub(crate) fn demo(&self) -> bool {
@@ -885,6 +965,31 @@ pub fn executable(name: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bar_opened_for_an_agent_keeps_the_chosen_driver() -> Result<()> {
+        let chosen = Options::parse_from(["skipper", "--driver", "llm", "--model", "gpt-x", "mcp"]);
+        let bar =
+            Options::try_parse_from(["skipper", "--bar"].into_iter().chain(chosen.driver_args()))?;
+        bar.validate()?;
+        assert!(bar.llm());
+        assert_eq!(bar.operator(), "gpt-x");
+        let plain = Options::parse_from(["skipper", "mcp"]);
+        assert!(plain.driver_args().is_empty() && !plain.llm());
+        Ok(())
+    }
+
+    #[test]
+    fn only_skydive_listens() {
+        let mut opts = Options::parse_from(["skipper", "--bar", "--driver", "llm"]);
+        opts.set_mic(true);
+        opts.set_system_audio(true);
+        assert!(!opts.mic() && !opts.system_audio());
+        for clash in ["--mic", "--wake-word", "--system-audio", "--planner"] {
+            let opts = Options::parse_from(["skipper", "--bar", "--driver", "llm", clash]);
+            assert!(opts.validate().is_err(), "{clash}");
+        }
+    }
 
     #[test]
     fn mic_can_be_enabled_after_starting_disabled() {

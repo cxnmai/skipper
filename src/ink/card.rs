@@ -85,6 +85,19 @@ impl Card {
         self.placement = Transform::from_translate(left + x, top + y).pre_scale(scale, scale);
     }
 
+    fn avoid(&mut self, panel: Option<Rect>) {
+        let Some(panel) = panel else { return };
+        if self.bounds().intersect(&panel).is_some() {
+            let bottom = panel.bottom().ceil() as i32;
+            let (_, top, _, height) = self.area;
+            if bottom > top && bottom < top + height {
+                self.area.1 = bottom;
+                self.area.3 -= bottom - top;
+                self.place();
+            }
+        }
+    }
+
     pub(super) fn bounds(&self) -> Rect {
         let bottom =
             self.placement.ty + (self.height() + shadow_depth(self.size)) * self.placement.sy;
@@ -421,6 +434,7 @@ impl Ink {
         color: Color,
         text: &str,
         now: Option<Instant>,
+        panel: Option<Rect>,
     ) -> Result<()> {
         ensure!(!text.trim().is_empty(), "Empty ink text");
         // Desktop ink uses 720p coordinates for a 1080p reference display.
@@ -434,6 +448,7 @@ impl Ink {
             .max(1.0);
         let mut new = Card::new(anchor, size, padding, color, self.text_area(anchor));
         new.shape(text, now.is_some())?;
+        new.avoid(panel);
         if self.can_stack
             && let Some(InkItem::Card(card)) = self.items.last_mut()
             && card.erasers.is_empty()
@@ -447,6 +462,7 @@ impl Ink {
                 card.lines.append(&mut new.lines);
                 card.place();
             }
+            card.avoid(panel);
             if let Some(now) = now {
                 card.schedule_reveal(old_len, now);
             }
