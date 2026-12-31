@@ -73,6 +73,18 @@ impl Area {
             bottom: self.bottom.max(other.bottom),
         }
     }
+    /// Panel bounds rounded outwards in the overlay's video coordinates.
+    pub(crate) fn rect(self, width: i32, height: i32) -> Option<tiny_skia::Rect> {
+        let start = |edge: f64, size: i32| (edge * f64::from(size)).floor() as f32;
+        let end = |edge: f64, size: i32| (edge * f64::from(size)).ceil() as f32;
+        tiny_skia::Rect::from_ltrb(
+            start(self.left, width),
+            start(self.top, height),
+            end(self.right, width),
+            end(self.bottom, height),
+        )
+    }
+
     pub(crate) fn paint(self, image: &mut RgbImage) {
         let (width, height) = image.dimensions();
         let first = |edge: f64, size: u32| (edge * f64::from(size)).floor() as u32;

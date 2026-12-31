@@ -669,8 +669,8 @@ mod linux {
                                 let result = if self.visible == visible { Ok(()) } else { self.redraw(visible) };
                                 let _ = reply.send(result);
                             }
-                            Some(Request::Apply(cmd,reply)) => {
-                                let result = self.ink.apply(&cmd).and_then(|cleared| self.redraw_ink().map(|_| crate::renderer::Applied { cleared, step: 0 }));
+                            Some(Request::Apply(cmd,panel,reply)) => {
+                                let result = self.ink.apply_avoiding(&cmd, panel).and_then(|cleared| self.redraw_ink().map(|_| crate::renderer::Applied { cleared, step: 0 }));
                                 let _ = reply.send(result);
                             }
                             Some(Request::Status(text,tone,reply)) => {

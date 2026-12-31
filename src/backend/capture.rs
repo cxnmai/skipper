@@ -588,6 +588,16 @@ impl Capture {
         Ok(CaptureTarget::Linux(target))
     }
 
+    /// The panel can cover the overlay even when it is hidden from capture.
+    pub(super) fn panel_area(&self) -> Option<Area> {
+        let Source::Linux(target) = &self.source else {
+            return None;
+        };
+        let current = target.borrow();
+        let output = current.as_ref()?.monitor.output.as_deref();
+        self.shield.as_ref()?.area(output)
+    }
+
     pub(crate) fn niri_output(&self) -> Result<Option<String>> {
         let Source::Linux(target) = &self.source else {
             return Ok(None);

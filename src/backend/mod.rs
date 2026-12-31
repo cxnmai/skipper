@@ -9,7 +9,7 @@ use tokio::{sync::mpsc, time::sleep};
 
 use crate::{
     actions::Actions,
-    ink::{Tone, is_drawing},
+    ink::{Tone, is_drawing, is_reply},
     options::{Mode, Options},
     overlay::OutputTarget,
     protocol::Screen,
@@ -201,11 +201,16 @@ impl Backend {
             self.capture.clear_banner();
         }
         if is_drawing(kind) {
+            let panel = if is_reply(cmd) {
+                self.capture.panel_area()
+            } else {
+                None
+            };
             let applied = self
                 .renderer
                 .as_ref()
                 .context("Overlay unavailable")?
-                .apply(cmd)
+                .apply_avoiding(cmd, panel)
                 .await?;
             return Ok(applied.cleared);
         }

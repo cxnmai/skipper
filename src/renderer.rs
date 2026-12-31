@@ -11,7 +11,7 @@ use tokio::{
     time::timeout,
 };
 
-use crate::{ink::Tone, overlay::OutputTarget, protocol::Screen, sandbox::Sandbox};
+use crate::{ink::Tone, overlay::OutputTarget, protocol::Screen, sandbox::Sandbox, shield::Area};
 
 #[derive(Debug, Default)]
 pub struct Applied {
@@ -40,7 +40,7 @@ impl StatusKind {
     }
 }
 pub(crate) enum Request {
-    Apply(Value, oneshot::Sender<Result<Applied>>),
+    Apply(Value, Option<Area>, oneshot::Sender<Result<Applied>>),
     Status(String, StatusKind, oneshot::Sender<Result<()>>),
     Visible(bool, oneshot::Sender<Result<()>>),
     Reset(oneshot::Sender<Result<()>>),
@@ -75,7 +75,7 @@ impl Renderer {
                 let mut sandbox = Sandbox::new(demo);
                 while let Some(request) = requests.blocking_recv() {
                     match request {
-                        Request::Apply(cmd, reply) => {
+                        Request::Apply(cmd, _, reply) => {
                             let _ = reply.send(sandbox.execute(&cmd));
                         }
                         Request::Frame(reply) => {
@@ -156,7 +156,11 @@ impl Renderer {
     }
 
     pub async fn apply(&self, cmd: &Value) -> Result<Applied> {
-        self.request(|reply| Request::Apply(cmd.clone(), reply))
+        self.apply_avoiding(cmd, None).await
+    }
+
+    pub(crate) async fn apply_avoiding(&self, cmd: &Value, panel: Option<Area>) -> Result<Applied> {
+        self.request(|reply| Request::Apply(cmd.clone(), panel, reply))
             .await
     }
 

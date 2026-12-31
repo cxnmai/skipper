@@ -2482,7 +2482,7 @@ mod tests {
             drop(tx);
             let mut commands = std::pin::pin!(session.commands(backend, rx, false));
             assert!(futures_util::poll!(&mut commands).is_pending());
-            let Request::Apply(text, applied) = requests.try_recv()? else {
+            let Request::Apply(text, _, applied) = requests.try_recv()? else {
                 panic!()
             };
             assert_eq!(text["tool"], "text1");
@@ -2492,7 +2492,7 @@ mod tests {
             applied.send(Ok(Applied::default())).unwrap();
             commands.await?;
             assert!(futures_util::poll!(&mut clear).is_pending());
-            let Request::Apply(cmd, applied) = requests.try_recv()? else {
+            let Request::Apply(cmd, _, applied) = requests.try_recv()? else {
                 panic!()
             };
             assert_eq!(cmd["type"], "annotations.clear");
@@ -2509,7 +2509,7 @@ mod tests {
         // Reverse order: an in-flight local clear must finish before a new text1 prints.
         let mut clear = std::pin::pin!(session.clear_overlay(Some(&renderer)));
         assert!(futures_util::poll!(&mut clear).is_pending());
-        let Request::Apply(cmd, clear_applied) = requests.try_recv()? else {
+        let Request::Apply(cmd, _, clear_applied) = requests.try_recv()? else {
             panic!()
         };
         assert_eq!(cmd["type"], "annotations.clear");
@@ -2529,7 +2529,7 @@ mod tests {
             .unwrap();
         clear.await?;
         assert!(futures_util::poll!(&mut commands).is_pending());
-        let Request::Apply(text, text_applied) = requests.try_recv()? else {
+        let Request::Apply(text, _, text_applied) = requests.try_recv()? else {
             panic!()
         };
         assert_eq!(text["text"], "after clear");
@@ -4539,7 +4539,7 @@ mod tests {
         let input_task = tokio::spawn(async move {
             while let Some(req) = input_requests.recv().await {
                 match req {
-                    Request::Apply(_, reply) => {
+                    Request::Apply(_, _, reply) => {
                         clicks.fetch_add(1, Ordering::Relaxed);
                         let _ = reply.send(Ok(crate::renderer::Applied {
                             step: 2,

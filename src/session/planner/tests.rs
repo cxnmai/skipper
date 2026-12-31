@@ -1237,7 +1237,7 @@ async fn planner_routes_text1_ink_replies_without_drawing_on_overlay() -> Result
         .await?;
 
         // Only the explicit @label callout and pen stroke should hit the desktop overlay.
-        let Request::Apply(first_draw, reply) =
+        let Request::Apply(first_draw, _, reply) =
             timeout(Duration::from_secs(2), draw_requests.recv())
                 .await?
                 .unwrap()
@@ -1247,7 +1247,7 @@ async fn planner_routes_text1_ink_replies_without_drawing_on_overlay() -> Result
         assert_eq!(first_draw["text"], "@label Total");
         reply.send(Ok(Applied::default())).unwrap();
 
-        let Request::Apply(second_draw, reply) =
+        let Request::Apply(second_draw, _, reply) =
             timeout(Duration::from_secs(2), draw_requests.recv())
                 .await?
                 .unwrap()

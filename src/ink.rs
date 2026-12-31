@@ -1066,15 +1066,29 @@ impl Ink {
     }
 
     pub fn apply(&mut self, cmd: &Value) -> Result<bool> {
-        self.apply_inner(cmd, self.typewriter.then(Instant::now))
+        self.apply_avoiding(cmd, None)
+    }
+
+    pub(crate) fn apply_avoiding(
+        &mut self,
+        cmd: &Value,
+        panel: Option<crate::shield::Area>,
+    ) -> Result<bool> {
+        let panel = panel.and_then(|area| area.rect(self.width, self.height));
+        self.apply_inner(cmd, self.typewriter.then(Instant::now), panel)
     }
 
     #[cfg(test)]
     pub(crate) fn apply_at(&mut self, cmd: &Value, now: Instant) -> Result<bool> {
-        self.apply_inner(cmd, self.typewriter.then_some(now))
+        self.apply_inner(cmd, self.typewriter.then_some(now), None)
     }
 
-    fn apply_inner(&mut self, cmd: &Value, now: Option<Instant>) -> Result<bool> {
+    fn apply_inner(
+        &mut self,
+        cmd: &Value,
+        now: Option<Instant>,
+        panel: Option<Rect>,
+    ) -> Result<bool> {
         let kind = cmd["type"].as_str().context("Missing drawing type")?;
         ensure!(is_drawing(kind), "Unsupported drawing type");
         let short = kind.rsplit('.').next().unwrap_or_default();
@@ -1086,11 +1100,11 @@ impl Ink {
                 self.positions.clear();
                 self.shapes.clear();
             }
-            "ink" => return self.draw_ink(cmd, cmd["tool"].as_str().unwrap_or("pen"), now),
+            "ink" => return self.draw_ink(cmd, cmd["tool"].as_str().unwrap_or("pen"), now, panel),
             "pen" | "pen2" | "pen3" | "pen4" | "pen5" | "pen6" | "pen7" | "eraser" => {
-                return self.draw_ink(cmd, short, now);
+                return self.draw_ink(cmd, short, now, None);
             }
-            "text1" if cmd["points"].is_array() => return self.draw_ink(cmd, short, now),
+            "text1" if cmd["points"].is_array() => return self.draw_ink(cmd, short, now, panel),
             _ => {
                 // Validate before storing a shape that must be replayable on every redraw.
                 let mut scratch =
@@ -1109,7 +1123,13 @@ impl Ink {
         Ok(short == "clear")
     }
 
-    fn draw_ink(&mut self, cmd: &Value, tool: &str, now: Option<Instant>) -> Result<bool> {
+    fn draw_ink(
+        &mut self,
+        cmd: &Value,
+        tool: &str,
+        now: Option<Instant>,
+        panel: Option<Rect>,
+    ) -> Result<bool> {
         let mut cleared = false;
         ensure!(
             matches!(
@@ -1129,7 +1149,7 @@ impl Ink {
         let color = Color::parse(cmd["color"].as_str().unwrap_or("primary"));
         if tool == "text1" {
             let text = cmd["text"].as_str().context("Missing ink text")?;
-            self.add_card(path[0], size, color, text, now)?;
+            self.add_card(path[0], size, color, text, now, panel)?;
         } else if tool == "eraser" {
             let eraser = Eraser {
                 path: Arc::new(polyline(&path)?),
@@ -2357,6 +2377,38 @@ mod tests {
             huge_width > 1200,
             "expected huge reply to widen beyond 42% column, got {huge_width}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn cards_overlapping_the_bar_move_below_it_but_other_ink_stays_put() -> Result<()> {
+        let panel = serde_json::from_value(json!({
+            "left": 0.3, "top": 0.0, "right": 0.7, "bottom": 0.2
+        }))?;
+        let right =
+            json!({"type":"computer.ink","tool":"text1","points":[[320,20]],"text":"Reply"});
+        let left = json!({"type":"computer.text1","points":[[50,20]],"text":"Label"});
+        let pen = json!({"type":"computer.ink","tool":"pen","points":[[300,35],[360,35]]});
+        let mut reference = Ink::new(640, 480);
+        reference.apply(&left)?;
+        let [InkItem::Card(plain)] = reference.items.as_slice() else {
+            panic!("missing reference card");
+        };
+
+        let mut ink = Ink::new(640, 480);
+        ink.apply_avoiding(&right, Some(panel))?;
+        ink.apply_avoiding(&left, Some(panel))?;
+        ink.apply_avoiding(&pen, Some(panel))?;
+        let [InkItem::Card(reply), InkItem::Card(label), InkItem::Pen(_)] = ink.items.as_slice()
+        else {
+            panic!("missing ink");
+        };
+        assert!(reply.bounds().top() >= 96.0);
+        assert_eq!(label.bounds(), plain.bounds());
+        let mut frame = Pixmap::new(640, 480).context("frame")?;
+        ink.paint(&mut frame, 640, 480)?;
+        assert!(frame.pixel(320, 35).is_some_and(|pixel| pixel.alpha() > 0));
+        assert!(frame.pixel(320, 70).is_some_and(|pixel| pixel.alpha() == 0));
         Ok(())
     }
 
