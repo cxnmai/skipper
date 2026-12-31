@@ -90,7 +90,7 @@ model = "gpt-6-luna" # any model your account offers that can see images
 ```
 
 - It takes typed requests only, and can’t be combined with the planner, voice or wake word.
-- **You approve steps that send, buy, delete, sign in or change the system.** Turning one down ends the request. Skipper goes by what the model says it is pressing and by the name of the control, so a mislabeled button can get past it. Stay present.
+- **The LLM driver executes actions without Skipper approval prompts**, including sending, buying, deleting and system changes. Stay present; use Pause or Stop to interrupt it. The model's own behaviour still applies.
 - Skipper skips a click if the screen has changed there since the model looked.
 - Screenshots of the whole display go to OpenAI, and requests count toward your Codex usage.
 

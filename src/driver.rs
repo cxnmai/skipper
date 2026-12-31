@@ -1,7 +1,7 @@
 //! An ordinary vision model in Skydive's place.
 //!
 //! It sits where `skipper-rtc` does and speaks the same packets, so commands go
-//! through the same executor, pause, panel shield and approval prompt. The model
+//! through the same executor, pause and panel shield. The model
 //! looks at a still picture, answers with a few steps, and looks again.
 use std::{
     collections::VecDeque,
@@ -13,10 +13,7 @@ use anyhow::{Context, Result};
 use base64::{Engine as _, prelude::BASE64_STANDARD};
 use image::RgbImage;
 use serde_json::{Value, json};
-use tokio::{
-    sync::{mpsc, watch},
-    time::{sleep, timeout},
-};
+use tokio::sync::{mpsc, watch};
 
 use crate::{
     auth,
@@ -27,8 +24,9 @@ use crate::{
     session::{Incoming, Packet},
 };
 
-mod gate;
 mod model;
+mod stale;
+pub(crate) use model::TURNS;
 use model::{Action, Model, Op, Status, Turn};
 
 const MAX_TURNS: usize = 80;
@@ -38,8 +36,6 @@ const PICTURES: usize = 2;
 const REACT: Duration = Duration::from_millis(700);
 /// How long the screen may keep moving before it is shown to the model anyway.
 const SETTLE: Duration = Duration::from_millis(1500);
-/// How long the panel may take to hand the keyboard back after an approval.
-const HAND_BACK: Duration = Duration::from_secs(1);
 
 struct Frame {
     seq: u64,
@@ -76,21 +72,17 @@ enum Event {
     Results(Value),
 }
 
-enum Outcome {
-    Ran(String),
-    /// The user turned a step down, which ends the request.
-    Refused(String),
-}
-
+/// Operate the desktop with the instructions that Skydive would get in this `offer`.
 pub(crate) async fn run(
     opts: &Options,
     screen: Screen,
+    offer: &Value,
     incoming: Incoming,
     outgoing: mpsc::Receiver<Packet>,
     trace: &Trace,
 ) -> Result<()> {
     let client = auth::resolve_for(&opts.accounts).await?.client()?;
-    let model = Model::new(client, opts);
+    let model = Model::new(client, opts, offer);
     println!(
         "[LLM] {} at {}x{}",
         opts.model(),
@@ -124,6 +116,7 @@ async fn drive(
         commands: 0,
         looks: 0,
         replied: false,
+        drew: false,
         trace,
     };
     tokio::select! {
@@ -191,7 +184,10 @@ struct Operator<'a> {
     history: Vec<Value>,
     commands: u64,
     looks: u64,
+    /// A reply is on screen, to be cleared by the next request.
     replied: bool,
+    /// So are drawings, which may be wanted for longer.
+    drew: bool,
     trace: &'a Trace,
 }
 
@@ -214,7 +210,7 @@ impl Operator<'_> {
 
     /// Work on what the user asked until it is done. Returns what to tell them.
     async fn perform(&mut self) -> Result<String> {
-        if std::mem::take(&mut self.replied) {
+        if std::mem::take(&mut self.replied) && !self.drew {
             let _ = self.command(json!({"type":"annotations.clear"})).await?;
         }
         let mut before = None;
@@ -239,21 +235,15 @@ impl Operator<'_> {
                 &json!({"ms":asked.elapsed().as_millis() as u64,"usage":reply.usage}),
             );
             self.history.extend(reply.items);
-            let outcome = match reply.turn {
-                Err(error) => Outcome::Ran(format!("Nothing was run: {error:#}.")),
+            let report = match reply.turn {
+                Err(error) => format!("Nothing was run: {error:#}."),
                 Ok(turn) if turn.actions.is_empty() && turn.status != Status::Working => {
                     self.call = Some((reply.call_id, "Shown to the user.".into()));
                     return Ok(turn.say);
                 }
                 Ok(turn) => self.act(&turn, &view, running).await?,
             };
-            match outcome {
-                Outcome::Ran(report) => self.call = Some((reply.call_id, report)),
-                Outcome::Refused(report) => {
-                    self.call = Some((reply.call_id, report));
-                    return Ok("Stopped, because that step was not approved.".into());
-                }
-            }
+            self.call = Some((reply.call_id, report));
             before = Some(view);
         }
         Ok(format!(
@@ -381,7 +371,7 @@ impl Operator<'_> {
         Ok(())
     }
 
-    async fn act(&mut self, turn: &Turn, view: &View, running: u64) -> Result<Outcome> {
+    async fn act(&mut self, turn: &Turn, view: &View, running: u64) -> Result<String> {
         if !turn.note.trim().is_empty() {
             self.tell(json!({"type":"computer.label.updated","text":turn.note}))
                 .await?;
@@ -390,18 +380,9 @@ impl Operator<'_> {
         let mut report = Vec::new();
         for (index, action) in turn.actions.iter().enumerate() {
             let name = format!("Step {} ({:?})", index + 1, action.op);
-            let result = match self.step(action, index, view, &focus, running).await? {
-                Step::Refused => {
-                    return Ok(Outcome::Refused(format!(
-                        "{name} was turned down by the user."
-                    )));
-                }
-                Step::Failed(why) => Err(why),
-                Step::Done => Ok(()),
-            };
-            match result {
-                Ok(()) => report.push(format!("{name}: done.")),
-                Err(why) => {
+            match self.step(action, index, view, &focus, running).await? {
+                Step::Done => report.push(format!("{name}: done.")),
+                Step::Failed(why) => {
                     report.push(format!(
                         "{name}: not done, {why}. Later steps were not run."
                     ));
@@ -416,7 +397,7 @@ impl Operator<'_> {
         if report.is_empty() {
             report.push("No steps were given.".into());
         }
-        Ok(Outcome::Ran(report.join("\n")))
+        Ok(report.join("\n"))
     }
 
     async fn step(
@@ -431,25 +412,6 @@ impl Operator<'_> {
             Ok(commands) => commands,
             Err(error) => return Ok(Step::Failed(format!("{error:#}"))),
         };
-        if gate::commits(action) && action.label.trim().is_empty() {
-            return Ok(Step::Failed(
-                "say in `label` what this presses or what enter will do".into(),
-            ));
-        }
-        if let Some(reason) = gate::approval(action) {
-            let confirm =
-                json!({"type":"computer.confirm","title":title(action),"description":reason});
-            if self.command(confirm).await?.is_err() {
-                return Ok(Step::Refused);
-            }
-            // The user answered in the panel, which had the keyboard.
-            let _ = timeout(HAND_BACK, async {
-                while self.focus().await.is_ok_and(|now| now.id != focus.id) {
-                    sleep(Duration::from_millis(50)).await;
-                }
-            })
-            .await;
-        }
         if self.incoming.running() != Some(running) {
             return Ok(Step::Failed("the user paused you".into()));
         }
@@ -468,7 +430,7 @@ impl Operator<'_> {
                 self.after(seq + 1).await?
             };
             let same = match (view.frame.pixels(), now.pixels()) {
-                (Some(seen), Some(now)) => !gate::changed(seen, now, x, y),
+                (Some(seen), Some(now)) => !stale::changed(seen, now, x, y),
                 _ => false,
             };
             if !same {
@@ -484,6 +446,11 @@ impl Operator<'_> {
             if let Err(why) = self.command(command).await? {
                 return Ok(Step::Failed(why));
             }
+        }
+        match action.op {
+            Op::Ink => self.drew = true,
+            Op::ClearInk => self.drew = false,
+            _ => {}
         }
         Ok(Step::Done)
     }
@@ -546,20 +513,6 @@ impl Operator<'_> {
 enum Step {
     Done,
     Failed(String),
-    Refused,
-}
-
-fn title(action: &Action) -> String {
-    let label = action.label.trim();
-    match (action.op, action.text.as_deref()) {
-        (Op::Type, Some(text)) => format!("Type “{}”", text.trim()),
-        (Op::Key, _) => format!(
-            "Press {} for “{label}”",
-            action.keys.as_deref().unwrap_or_default().join("+")
-        ),
-        (Op::Drag, _) => format!("Drag “{label}”"),
-        _ => format!("Click “{label}”"),
-    }
 }
 
 fn forget_pictures(history: &mut [Value]) {

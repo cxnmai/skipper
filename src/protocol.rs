@@ -56,7 +56,7 @@ impl Screen {
     }
 
     fn session_with_bindings(self, opts: &Options, niri: Option<&str>) -> Value {
-        let device = platform::instructions(opts.mode, niri.is_some());
+        let device = platform::instructions(opts.mode, !opts.llm());
         let (w, h) = (self.width, self.height);
         let mut context = format!(
             "You are controlling a {w}x{h} {device} Click coordinates are in image pixels (0..{w}, 0..{h}). When the task is complete, wait for further instructions. Use hangup only when asked to end the session."
@@ -145,6 +145,9 @@ impl Screen {
         } else if directed {
             computer["drawing"] = json!({"supported":["ink"]});
             context.push_str(" Enabled drawing tools: text1. Use text1 only for [To Planner] reports to the parent; they are delivered to the planner without drawing on screen.");
+        }
+        if opts.llm() {
+            context.push_str(crate::driver::TURNS);
         }
         let mut session = json!({"type":"skydive", "computer":computer, "context":context});
         if !directed && !opts.prompt().is_empty() {
@@ -1154,6 +1157,32 @@ mod tests {
         assert!(context.contains("Vicinae"));
         assert!(context.contains("[Planner] Directive:"));
         assert_eq!(session["computer"]["platform"], "macos");
+    }
+
+    #[test]
+    fn another_model_gets_the_instructions_that_skydive_gets() {
+        let screen = Screen {
+            width: 1280,
+            height: 720,
+            ink: true,
+        };
+        for extra in [
+            &["--bar"][..],
+            &["--prompt", "help", "--context", "Use metric units"],
+        ] {
+            let context = |driver: &str| {
+                let args = ["skipper", "--mode", "linux", "--driver", driver];
+                let mut opts = Options::parse_from(args.iter().chain(extra));
+                opts.set_session_context(Some("Second monitor is off".into()));
+                let session = screen.session_with_bindings(&opts, Some("\nDisplays: DP-1."));
+                session["context"].as_str().unwrap().to_owned()
+            };
+            let skydive = context("skydive");
+            let from = skydive.find(" Skydive has no built-in profile").unwrap();
+            let to = skydive.find(" Click coordinates").unwrap();
+            let shared = format!("{}{}", &skydive[..from], &skydive[to..]);
+            assert_eq!(context("llm"), format!("{shared}{}", crate::driver::TURNS));
+        }
     }
 
     #[test]

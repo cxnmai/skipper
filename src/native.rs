@@ -247,9 +247,10 @@ pub async fn run(opts: &Options, mut backend: Backend, trace: Trace) -> Result<(
                     result = read(&mut worker.reader, peer.incoming, &ice) => result?,
                 }
             } else {
+                let offer = screen.prepare_session(opts, &backend.capture).await?;
                 tokio::select! {
                     result = session.run(&mut backend, events) => result?,
-                    result = driver::run(opts, screen, peer.incoming, peer.outgoing, &trace) => result?,
+                    result = driver::run(opts, screen, &offer, peer.incoming, peer.outgoing, &trace) => result?,
                 }
             }
             ensure!(
@@ -424,9 +425,10 @@ pub async fn run_controlled(
                     result = read(&mut worker.reader, peer.incoming, &ice) => result?,
                 }
             } else {
+                let offer = screen.prepare_session(opts, &backend.capture).await?;
                 tokio::select! {
                     result = session.run_with_control(&mut backend, events, Some(control)) => result?,
-                    result = driver::run(opts, screen, peer.incoming, peer.outgoing, &trace) => result?,
+                    result = driver::run(opts, screen, &offer, peer.incoming, peer.outgoing, &trace) => result?,
                 }
             }
             ensure!(

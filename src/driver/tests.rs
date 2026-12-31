@@ -7,7 +7,11 @@ use crate::{
 use anyhow::bail;
 use axum::{Json, Router, routing::post};
 use clap::Parser;
-use tokio::{net::TcpListener, sync::oneshot};
+use tokio::{
+    net::TcpListener,
+    sync::oneshot,
+    time::{sleep, timeout},
+};
 
 type Asked = (Value, oneshot::Sender<String>);
 
@@ -49,9 +53,8 @@ impl Desk {
     }
 }
 
-fn click(x: u32, y: u32, label: &str) -> Value {
-    json!({"op":"click","x":x,"y":y,"x2":null,"y2":null,"text":null,"keys":null,
-        "amount":null,"label":label,"effect":"none"})
+fn click(x: u32, y: u32) -> Value {
+    json!({"op":"click","x":x,"y":y})
 }
 
 fn turn(actions: Value, status: &str, say: &str) -> String {
@@ -103,9 +106,10 @@ async fn desk(script: impl AsyncFnOnce(&mut Desk) -> Result<()>) -> Result<u8> {
         }),
     );
     let server = tokio::spawn(axum::serve(listener, app).into_future());
-    let model = Model::new(reqwest::Client::builder().no_proxy().build()?, &opts).at(endpoint);
-
     let mut backend = Backend::open(&opts).await?;
+    let offer = backend.screen.session(&opts);
+    let client = reqwest::Client::builder().no_proxy().build()?;
+    let model = Model::new(client, &opts, &offer).at(endpoint);
     let (observer, events) = mpsc::unbounded_channel();
     let (control, commands) = mpsc::channel(8);
     let mut desk = Desk {
@@ -143,7 +147,7 @@ async fn looks_acts_and_answers_then_takes_a_follow_up() -> Result<()> {
                 .contains("The user says: Press both buttons")
         );
         assert_eq!(pictures(&request), 1);
-        let steps = json!([click(300, 360, "Green"), click(960, 480, "Blue")]);
+        let steps = json!([click(300, 360), click(960, 480)]);
         answer.send(turn(steps, "working", "")).unwrap();
 
         let (request, answer) = desk.asked().await?;
@@ -186,43 +190,33 @@ async fn looks_acts_and_answers_then_takes_a_follow_up() -> Result<()> {
 }
 
 #[tokio::test]
-async fn a_committing_step_waits_for_the_user_and_a_refusal_ends_the_request() -> Result<()> {
-    let prompt = |event| match event {
-        SessionEvent::ConfirmPrompt(Some(request)) => Some(request),
-        _ => None,
-    };
+async fn requested_actions_run_without_application_approval_prompts() -> Result<()> {
     let pressed = desk(async |desk| {
-        desk.say("Order it").await?;
+        desk.say("Send the message and delete the draft").await?;
         let (_, answer) = desk.asked().await?;
-        let steps = json!([click(300, 360, "Place order"), click(960, 480, "Blue")]);
-        answer.send(turn(steps.clone(), "working", "")).unwrap();
-        let request = desk.until(prompt).await?;
-        assert_eq!(request.title, "Click “Place order”");
-        let respond = |approved| ControlCommand::ConfirmResponse {
-            command_id: request.command_id.clone(),
-            approved,
-        };
-        desk.control.send(respond(false)).await?;
-        assert!(desk.reply().await?.contains("not approved"));
-        assert!(desk.asked.try_recv().is_err());
-
-        desk.say("Actually, do order it, but nothing else").await?;
-        let (request, answer) = desk.asked().await?;
-        assert!(told(&request).contains("turned down"));
-        answer.send(turn(json!([steps[0]]), "working", "")).unwrap();
-        let request = desk.until(prompt).await?;
-        desk.control
-            .send(ControlCommand::ConfirmResponse {
-                command_id: request.command_id,
-                approved: true,
-            })
-            .await?;
+        answer
+            .send(turn(
+                json!([
+                    click(300, 360),
+                    {"op":"type","text":"sudo example\n"},
+                    click(960, 480)
+                ]),
+                "working",
+                "",
+            ))
+            .unwrap();
         let (request, _) = desk.asked().await?;
-        assert_eq!(told(&request), "Step 1 (Click): done.");
+        assert_eq!(
+            told(&request),
+            "Step 1 (Click): done.\nStep 2 (Type): done.\nStep 3 (Click): done."
+        );
+        while let Ok(event) = desk.events.try_recv() {
+            assert!(!matches!(event, SessionEvent::ConfirmPrompt(Some(_))));
+        }
         Ok(())
     })
     .await?;
-    assert_eq!(pressed, 1);
+    assert_eq!(pressed, 2);
     Ok(())
 }
 
@@ -238,7 +232,7 @@ async fn never_clicks_what_changed_while_the_model_was_thinking() -> Result<()> 
             )
             .await?;
         sleep(Duration::from_millis(400)).await;
-        let steps = json!([click(300, 360, "Green"), click(960, 480, "Blue")]);
+        let steps = json!([click(300, 360), click(960, 480)]);
         answer.send(turn(steps, "working", "")).unwrap();
         let (request, _) = desk.asked().await?;
         assert!(
@@ -265,7 +259,7 @@ async fn steps_planned_before_a_pause_are_dropped() -> Result<()> {
         let paused = |event| matches!(event, SessionEvent::ActionsPaused(true)).then_some(());
         desk.until(paused).await?;
         answer
-            .send(turn(json!([click(300, 360, "Green")]), "working", ""))
+            .send(turn(json!([click(300, 360)]), "working", ""))
             .unwrap();
         sleep(Duration::from_millis(400)).await;
         // It doesn't go on thinking, and spending, while paused.
@@ -289,15 +283,15 @@ async fn a_correction_replaces_the_answer_it_interrupts() -> Result<()> {
         let (_, stale) = desk.asked().await?;
         desk.say("No, press blue").await?;
         let (request, answer) = desk.asked().await?;
-        let _ = stale.send(turn(json!([click(300, 360, "Green")]), "working", ""));
+        let _ = stale.send(turn(json!([click(300, 360)]), "working", ""));
         let input = request["input"].to_string();
         assert!(input.contains("Press green") && input.contains("No, press blue"));
-        // An unlabelled press is sent back rather than guessed at.
+        // A step it can't carry out is explained.
         answer
-            .send(turn(json!([click(960, 480, "")]), "working", ""))
+            .send(turn(json!([click(5000, 480)]), "working", ""))
             .unwrap();
         let (request, _) = desk.asked().await?;
-        assert!(told(&request).contains("`label`"));
+        assert!(told(&request).contains("outside"));
         Ok(())
     })
     .await?;
